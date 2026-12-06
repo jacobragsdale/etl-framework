@@ -4,10 +4,12 @@ fields under a double underscore. A database without a `WRITE` block can be read
 read-only credentials runs a job, and writes nothing. A job's `main.py` names the settings file it reads, such as
 `.env.prod`; the command line reads the process's environment, as `uv run --env-file .env` sets it."""
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Literal, override
 
-from pydantic import AliasChoices, Field, SecretStr
+from fi_job_contract.connections import MSSQL_STRUCTURED_KEYS, resolve_mssql_connection_string
+from pydantic import AliasChoices, ConfigDict, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from etl_framework.params import Model
@@ -17,32 +19,92 @@ from etl_framework.storage import Root
 LEDGER = r"^[A-Za-z_][A-Za-z0-9_$]{0,127}(\.[A-Za-z_][A-Za-z0-9_$]{0,127})?$"
 
 
+_SECRET_INPUT = ConfigDict(hide_input_in_errors=True)
+"""An error would otherwise print the table it failed on, password and all."""
+
+
 class Limits(Model):
+    model_config = _SECRET_INPUT
+
     timeout_s: Annotated[int, Field(ge=1)]
     """Seconds each statement may take, the login included, though a login never waits more than 30."""
     max_rows: Annotated[int, Field(ge=1)]
     """The most rows a query may return: one that returns more fails, rather than filling the run's memory."""
+    max_concurrent: Annotated[int, Field(ge=1)] | None = None
+    """Accepted so a `trellis` source table serves both frameworks; `etl-framework` opens one connection per database
+    at a time, so it does not use it."""
+
+
+def _structured_to_connection_string(data: object, *, parent: Mapping[str, object] | None = None) -> object:
+    """`data` with its structured MSSQL keys (`server`, `database`, `user`, ...) replaced by the `connection_string`
+    `fi_job_contract.connections` builds from them, inheriting the target and TLS settings from `parent`. Any other key
+    is left for the model to check, so a misspelled one is still refused."""
+    if not isinstance(data, Mapping):
+        return data
+    return _resolved({str(key): value for key, value in data.items()}, parent=parent)
+
+
+def _resolved(values: dict[str, object], *, parent: Mapping[str, object] | None) -> dict[str, object]:
+    if values.get("connection_string") is not None and not MSSQL_STRUCTURED_KEYS & values.keys():
+        return values
+    connection = {key: _revealed(value) for key, value in values.items() if key == "connection_string" or key in MSSQL_STRUCTURED_KEYS}
+    rest = {key: value for key, value in values.items() if key != "connection_string" and key not in MSSQL_STRUCTURED_KEYS}
+    try:
+        resolved = resolve_mssql_connection_string(connection, parent=None if parent is None else {key: _revealed(value) for key, value in parent.items()})
+    except TypeError as error:  # pydantic reports a ValueError raised here as a validation error, and lets a TypeError through
+        raise ValueError(str(error)) from None
+    return {**rest, "connection_string": resolved}
+
+
+def _revealed(value: object) -> object:
+    return value.get_secret_value() if isinstance(value, SecretStr) else value
 
 
 class MssqlWrite(Model):
+    model_config = _SECRET_INPUT
+
     connection_string: SecretStr
-    """A login that may insert, update and delete in the job's tables and in the ledger, and nothing else needs."""
+    """A login that may insert, update and delete in the job's tables and in the ledger, and nothing else needs. Or,
+    instead, the structured `user` and `password` (or `auth`), taking `server`, `database`, `port`, `encrypt`,
+    `trust_server_certificate` and `options` from the database's own block unless set here; a block with neither
+    connects as the database's read login."""
     ledger: Annotated[str, Field(pattern=LEDGER)]
     """The ledger table, as `etl ddl --ledger --dialect mssql` creates it, such as `etl.publishes`."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _structured(cls, data: object) -> object:
+        return _structured_to_connection_string(data)
 
 
 class MssqlSettings(Limits):
     kind: Literal["mssql"]
     connection_string: SecretStr
-    """A login that may read, such as `Server=host;Database=db;Authentication=ActiveDirectoryDefault;Encrypt=yes`."""
-    isolation: Literal["snapshot", "read_committed"]
+    """A login that may read, such as `Server=host;Database=db;Authentication=ActiveDirectoryDefault;Encrypt=yes`. Or,
+    instead, the structured `server`, `database`, `port`, `auth` (`entra`, the default without a user; `sql`;
+    `integrated`), `user`, `password`, `encrypt` (`yes`, the default; `strict`; `no`), `trust_server_certificate`
+    (false by default) and `options`, from which `fi_job_contract.connections` builds the string. Never both."""
+    isolation: Literal["snapshot", "read_committed"] = "snapshot"
     """How a run's reads from this database see it: `snapshot`, all of them at one moment, which the database must
     allow (`ALTER DATABASE ... SET ALLOW_SNAPSHOT_ISOLATION ON`); `read_committed`, each query at its own."""
     write: MssqlWrite | None = None
     """How a run writes, where this machine may; without it, the database is never written."""
 
+    @model_validator(mode="before")
+    @classmethod
+    def _structured(cls, data: object) -> object:
+        if not isinstance(data, Mapping):
+            return data
+        values = {str(key): value for key, value in data.items()}
+        resolved = _resolved(values, parent=None)
+        if isinstance(write := values.get("write"), Mapping):
+            resolved["write"] = _structured_to_connection_string(write, parent=values)
+        return resolved
+
 
 class OracleWrite(Model):
+    model_config = _SECRET_INPUT
+
     user: str
     password: SecretStr
     ledger: Annotated[str, Field(pattern=LEDGER)]
@@ -55,10 +117,10 @@ class OracleSettings(Limits):
     """`host:port/service`, or a TNS alias."""
     user: str
     password: SecretStr
-    mode: Literal["thin", "thick"]
+    mode: Literal["thin", "thick"] = "thin"
     """`thin` needs no client libraries; `thick` loads Oracle Instant Client, which native network encryption and older
     servers need."""
-    isolation: Literal["read_only", "read_committed"]
+    isolation: Literal["read_only", "read_committed"] = "read_only"
     """How a run's reads from this database see it: `read_only`, all of them at one moment, which fails on a table
     whose definition changed in the seconds before (ORA-01466; a TRUNCATE counts); `read_committed`, each query at
     its own."""

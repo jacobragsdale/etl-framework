@@ -7,7 +7,7 @@ authors = [{ name = "Jacob Ragsdale", email = "jacobragsdale@pm.me" }]
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
-    "fi-job-contract>=0.2.0",
+    "fi-job-contract>=0.3.0",
     "grimp>=3.19",
     "httpx>=0.28.1",
     "mssql-python>=1.17.0",
@@ -34,7 +34,7 @@ module-name = "etl_framework"
 
 [tool.uv.sources]
 # PORT: replace this GitHub source with the internal package index once fi-job-contract is published there.
-fi-job-contract = { git = "https://github.com/jacobragsdale/fi-job-contract.git", tag = "v0.2.0" }
+fi-job-contract = { git = "https://github.com/jacobragsdale/fi-job-contract.git", tag = "v0.3.0" }
 
 [dependency-groups]
 dev = [

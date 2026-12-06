@@ -179,16 +179,54 @@ sources (`mssql`, `oracle`, `file`, `http`, or `package.module:ClassName` adapte
 `mssql-table`, `trellis`'s spelling of `mssql`), and alerting with lazy `${VAR}` substitution from environment variables
 or Kustomize Secrets.
 
-The file is the same dialect `trellis` reads (`fi-job-contract` >= 0.2). The location is the one given on the command
+The file is the same dialect `trellis` reads (`fi-job-contract` >= 0.3). The location is the one given on the command
 line (`etl manifest --environments`), else `FI_ENVIRONMENTS`, the platform's ConfigMap override, else
 `ETL_ENVIRONMENTS`; the section is `ETL_ENVIRONMENT`, else `FI_ENVIRONMENT`. An `[environments.<env>]` section may
 hold only `snapshot_root`, `sources`, `destinations`, `alerting`, `data`, `provider` and `providers`; any other key,
 such as a misspelling, fails with `ValueError` rather than being ignored.
 
+### SQL Server connections
+
+An `mssql` source is given either as a raw `connection_string` (legacy) or as structured fields, never both in one
+table. From the structured fields `fi_job_contract.connections` builds a connection string that is secure by default,
+`Encrypt=yes;TrustServerCertificate=no`, so Key Vault holds only a password, never a whole connection string:
+
+| Field | Meaning |
+|---|---|
+| `server`, `database` | Required. `server` may carry its port as `host,port`. |
+| `port` | Optional; appended as `server,port`. |
+| `auth` | `entra` (`Authentication=ActiveDirectoryDefault`, the default without `user` / `password`), `sql` (the default with them; needs both) or `integrated` (`Trusted_Connection=yes`). |
+| `user`, `password` | A SQL login, with `auth = "sql"`. |
+| `encrypt` | `yes` (default), `strict` or `no`. |
+| `trust_server_certificate` | `false` (default) or `true`. |
+| `options` | A table of further driver keys, such as `{ ApplicationName = "pricing-etl" }`; none may set the target, the login or TLS. |
+
+A `write` block takes `server`, `database`, `port`, `encrypt`, `trust_server_certificate` and `options` from its
+database unless it sets them, and never its login, so it needs only a `user` and `password` (or `auth`) and a
+`ledger`; a block that sets no login connects as the database's own:
+
+    [environments.prod.sources.warehouse]
+    kind = "mssql"
+    server = "sql.contoso.com"
+    database = "warehouse"
+    timeout_s = 300
+    max_rows = 5000000
+
+    [environments.prod.sources.warehouse.write]
+    user = "etl_writer"
+    password = "${WAREHOUSE_RW_PWD}"
+    ledger = "etl.publishes"
+
+The same fields work as variables, such as `ETL_DATABASES__WAREHOUSE__SERVER` and
+`ETL_DATABASES__WAREHOUSE__WRITE__PASSWORD`. So that one table serves `trellis` too, `isolation` defaults to
+`snapshot` (`mssql`) or `read_only` (`oracle`), Oracle's `mode` to `thin`, and `max_concurrent`, which `trellis` uses,
+is accepted and ignored.
+
 `etl manifest` sorts each `${VAR}` a job's sources, destinations and alerting use into `required_env_vars` (ConfigMap)
 or `required_secrets` (Secret), and fails closed: a variable is a Secret unless its name or key is provably safe (such
 as `*_HOST`, `*_PORT`, `*_ROOT`, or a `host` key) and neither carries a sensitive marker (`PWD`, `PASSWORD`, `DSN`,
-`TOKEN`, `KEY`, `CONN`, ...). So `${ORACLE_DSN}`, `${ORACLE_PWD}` and an unrecognised `${FOO}` are all Secrets.
+`TOKEN`, `KEY`, `CONN`, ...). So `${ORACLE_DSN}`, `${ORACLE_PWD}` and an unrecognised `${FOO}` are all Secrets. A
+job that only reads a database is not given its `write` block's variables; a job that writes it is.
 
 Legacy `ETL_DATABASES__NAME__*` environment variables remain fully supported alongside `ETL_SNAPSHOT_ROOT`,
 `ETL_LOG_LEVEL`, `ETL_LOG_FORMAT`, `ETL_GIT_SHA`, `JOB_STATUS_PATH`, `JOB_ATTEMPT`, and `JOB_MAX_ATTEMPTS`.

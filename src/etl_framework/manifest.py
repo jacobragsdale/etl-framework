@@ -144,8 +144,10 @@ def _required_vars(sources: list[str], destinations: list[str], *, env: environm
             env_vars.update(ev)
             secrets.update(sv)
         for name in sources:
-            if name in env.sources:
-                ev, sv = environments.extract_env_vars(env.sources[name])
+            if name in env.sources and name not in destinations:
+                # A database the job only reads: its pod never asks for the write block's credentials.
+                read_only = {key: value for key, value in env.sources[name].items() if key != "write"}
+                ev, sv = environments.extract_env_vars(read_only)
                 env_vars.update(ev)
                 secrets.update(sv)
         for name in destinations:

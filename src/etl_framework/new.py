@@ -19,7 +19,7 @@ _REPO = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
 # PORT: at work, set ETL_PACKAGE_INDEX to the internal package index so a new repo never falls back to these GitHub URLs.
 _GIT = "https://github.com/jacobragsdale/etl-framework"
 _CONTRACT_GIT = "https://github.com/jacobragsdale/fi-job-contract.git"
-_CONTRACT_TAG = "v0.2.0"
+_CONTRACT_TAG = "v0.3.0"
 _INDEX_ENV = "ETL_PACKAGE_INDEX"
 
 

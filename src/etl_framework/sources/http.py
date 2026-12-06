@@ -34,6 +34,8 @@ class HttpSourceConfig(Model):
     """Per-request timeout in seconds."""
     max_rows: Annotated[int, Field(ge=1)] = 1_000_000
     """Maximum records accepted from a single endpoint call."""
+    max_concurrent: Annotated[int, Field(ge=1)] | None = None
+    """Accepted so a `trellis` source table serves both frameworks; `etl-framework` does not use it."""
 
 
 class HttpSourceProtocol(Protocol):

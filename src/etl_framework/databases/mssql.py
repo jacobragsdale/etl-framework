@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import mssql_python
 import pandas as pd
 import pyarrow as pa
+from fi_job_contract.connections import describe_mssql_target
 
 from etl_framework.databases.base import LEDGER_COLUMNS, Counts, LedgerEntry, TooManyRowsError, binds_named, check_count, for_writing, ledger_values, naive_in_zone, rows_for_driver, slices
 from etl_framework.destination import DestColumn, TableSpec
@@ -47,8 +48,7 @@ def connect_to(connection_string: str, timeout_s: int, *, autocommit: bool) -> m
 
 def target_of(connection_string: str) -> str:
     """The server and database a connection string names, for errors: never its credentials."""
-    parts = {key.strip().lower(): value.strip() for key, _, value in (part.partition("=") for part in connection_string.split(";"))}
-    return f"{parts.get('server', '?')}, database {parts.get('database', '?')}"
+    return describe_mssql_target(connection_string)
 
 
 @dataclass(frozen=True)
@@ -81,7 +81,10 @@ class MssqlDatabase:
     @contextmanager
     def writing(self) -> Generator[MssqlWriter]:
         if self.settings.write is None:
-            msg = f"database {self.name!r} has no write settings: set ETL_DATABASES__{self.name.upper()}__WRITE__CONNECTION_STRING and __LEDGER"
+            msg = (
+                f"database {self.name!r} has no write settings: give it a write block with a ledger"
+                f" (ETL_DATABASES__{self.name.upper()}__WRITE__LEDGER, and a login as __WRITE__CONNECTION_STRING or __WRITE__USER and __PASSWORD)"
+            )
             raise LookupError(msg)
         start = time.perf_counter()
         with closing(connect_to(self.settings.write.connection_string.get_secret_value(), self.settings.timeout_s, autocommit=False)) as connection:

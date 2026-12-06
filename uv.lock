@@ -439,7 +439,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fi-job-contract", git = "https://github.com/jacobragsdale/fi-job-contract.git?tag=v0.2.0" },
+    { name = "fi-job-contract", git = "https://github.com/jacobragsdale/fi-job-contract.git?tag=v0.3.0" },
     { name = "grimp", specifier = ">=3.19" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "mssql-python", specifier = ">=1.17.0" },
@@ -468,8 +468,8 @@ dev = [
 
 [[package]]
 name = "fi-job-contract"
-version = "0.2.0"
-source = { git = "https://github.com/jacobragsdale/fi-job-contract.git?tag=v0.2.0#cdcd0c0248ea3b71d6599a241fef6b6c7655aebe" }
+version = "0.3.0"
+source = { git = "https://github.com/jacobragsdale/fi-job-contract.git?tag=v0.3.0#648bedea90528cf3b8dd593f2a5d954a8302e167" }
 
 [[package]]
 name = "filelock"

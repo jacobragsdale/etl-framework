@@ -1,13 +1,20 @@
 """Unified `environments.toml` configuration (aligned with `trellis` and `fi-data`): named sources, destinations, and
 alerting notifiers/routes per environment (`dev`, `qa`, `prod`), with lazy `${VAR}` substitution and pluggable
-`package.module:ClassName` adapters.
+`package.module:ClassName` adapters. An `mssql` source is either structured fields, from which
+`fi_job_contract.connections` builds an `Encrypt=yes;TrustServerCertificate=no` connection string (its `write` block
+inheriting the target and TLS settings), or a legacy raw `connection_string`; `MssqlSettings` resolves both.
 
-    [environments.prod.sources.source]
+    [environments.prod.sources.warehouse]
     kind = "mssql"
-    connection_string = "${SOURCE_CONNECTION_STRING}"
-    isolation = "snapshot"
+    server = "sql.contoso.com"
+    database = "warehouse"
     timeout_s = 300
     max_rows = 5000000
+
+    [environments.prod.sources.warehouse.write]
+    user = "etl_writer"
+    password = "${WAREHOUSE_RW_PWD}"
+    ledger = "etl.publishes"
 
     [environments.prod.sources.snowflake_dwh]
     kind = "fi_datasets.adapters:SnowflakeSource"
@@ -28,7 +35,7 @@ variable it cannot prove safe is a Secret."""
 import importlib
 import os
 from collections.abc import Mapping
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self, cast
@@ -139,7 +146,13 @@ class RuntimeEnvironment:
             msg = f"source or destination {name!r} is not defined in {self.env.file} [environments.{self.env.name}]"
             raise LookupError(msg)
         where = f"{self.env.file} [environments.{self.env.name}.sources.{name}]"
-        values = cast("dict[str, object]", substitute(raw, where=where, environ=self._environ))
+        if name in self.env.sources and "write" in raw:
+            base = {k: v for k, v in raw.items() if k != "write"}
+            values = cast("dict[str, object]", substitute(base, where=where, environ=self._environ))
+            with suppress(LookupError):
+                values["write"] = substitute(raw["write"], where=f"{where}.write", environ=self._environ)
+        else:
+            values = cast("dict[str, object]", substitute(raw, where=where, environ=self._environ))
         kind = str(values["kind"])
         try:
             if kind in _MSSQL_KINDS:
