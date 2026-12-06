@@ -44,7 +44,7 @@ The repo holds one job, `jobs/prices/`, copied from the package's example: daily
 a README that maps each kind of change to the file it goes in, a `Dockerfile`, a `.env.example`, and the agent files
 `etl sync` keeps current. `uv run etl new job NAME` adds a job, and `uv run etl manifest` exports
 `jobs-manifest.json` for Airflow 3 and Kustomize. To take etl-framework from an internal package index instead of
-GitHub, pass `--index URL`.
+GitHub, pass `--index URL`, or set `ETL_PACKAGE_INDEX` once so every `etl new repo` uses it.
 
 ## Documentation
 
@@ -62,8 +62,8 @@ them and `uv run etl docs PAGE` prints one.
 - [How etl-framework is put together](src/etl_framework/docs/explanation.md): why the framework owns the loop, why
   nothing about a table is assumed, and how reruns, the ledger and all-or-nothing publishing fit together.
 - [Platform architecture and Airflow 3 orchestration](docs/platform-and-airflow3-design.md): the Airflow 3 DAG
-  factory blueprint driven by `etl manifest`, morning-chain synergy with `trellis`, Control-M bridging on exit code 2,
-  Kustomize boundaries, Slack/Email Cloud Agent alerting, `fi-data` / `fi-datasets` convergence, and The Ricky Test.
+  factory blueprint driven by `etl manifest`, morning-chain synergy with `trellis`, Control-M bridging on exit code 3,
+  Kustomize boundaries, Slack/Email Cloud Agent alerting, `fi-data` / `fi-datasets` convergence, and The thirty-line test.
 - [The design](docs/design.md): the v0.1 core design decisions and [ADR 0001](docs/adr/0001-pandas-with-arrow-backed-columns.md).
 
 ## Develop etl-framework

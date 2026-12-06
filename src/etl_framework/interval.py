@@ -3,7 +3,7 @@ it. A query binds it as `interval_start` and `interval_end`, naive UTC datetimes
 names are long); a date compares with them as its midnight."""
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from typing import override
 
 
@@ -31,6 +31,19 @@ class Interval:
             msg = f"an interval is START..END, as 2026-11-05..2026-11-06, not {text!r}"
             raise ValueError(msg)
         return cls(_instant(start), _instant(end))
+
+    @classmethod
+    def for_date(cls, day: date) -> Interval:
+        """One-day UTC interval `[day 00:00Z, day+1 00:00Z)` for daily `--as-of YYYY-MM-DD` runs."""
+        start = datetime.combine(day, time(), UTC)
+        return cls(start, start + timedelta(days=1))
+
+    @property
+    def as_of_date(self) -> date | None:
+        """The business date when this interval is a single UTC day (`00:00Z..+1d 00:00Z`), else None."""
+        if self.start.time() == time() and self.end - self.start == timedelta(days=1):
+            return self.start.date()
+        return None
 
     def binds(self) -> dict[str, datetime]:
         """The interval as query binds: naive UTC, which every driver binds without a zone conversion of its own."""

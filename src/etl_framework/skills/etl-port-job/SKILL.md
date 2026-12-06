@@ -17,8 +17,8 @@ difference you find.
    (ledger-guarded). Non-SQL outputs map to `FileSink` or `HttpSink` (set `idempotent=False` if the endpoint cannot
    safely deduplicate retries).
 3. Move every query filter that depends on a parameter into the transform: queries bind only the interval.
-4. Port the old job's checks into `check`: return reasons for data/domain failures (exit code `4`) and raise
-   `etl.NotReady(...)` when an upstream Control-M or vendor feed has not landed yet (exit code `2`, defers cleanly).
+4. Port the old job's checks into `check`: return reasons for data/domain failures (exit code `5`) and raise
+   `etl.NotReady(...)` when an upstream Control-M or vendor feed has not landed yet (exit code `3`, reschedules cleanly).
 5. Prove the port: run the old job and the new one (`uv run etl run NAME ... --data DIR` on the same inputs, or
    against QA) and compare the outputs row for row by key. Record every difference in `PORTING.md`, and resolve each
    with the user.

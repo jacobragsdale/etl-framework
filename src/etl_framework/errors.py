@@ -1,27 +1,10 @@
-"""Structured failure classes and CLI exit codes, so Airflow 3 and other schedulers can distinguish upstream data that
-has not landed yet (defer without paging), transient infrastructure outages (auto-retry when retry_safe), and data or
-check failures (fail fast, save snapshot, do not retry).
+"""Structured failure classes and unified CLI exit codes shared via `fi_job_contract`.
 
 Pure: job code (such as `check`) may raise `NotReady` or `InvalidData` without importing any I/O."""
 
-EXIT_OK = 0
-"""Run succeeded (checked, or published with every ledger recorded)."""
-EXIT_ERROR = 1
-"""Unexpected code, configuration, or runtime error, or partial publish: fail fast."""
-EXIT_NOT_READY = 2
-"""Upstream data has not landed yet (`empty='fail'` or readiness check): defer/reschedule cleanly."""
-EXIT_UNAVAILABLE = 3
-"""Transient database, HTTP, or network outage: auto-retry with backoff when `retry_safe=True`."""
-EXIT_INVALID_DATA = 4
-"""Bad upstream data, schema mismatch, or output check failed: fail fast, save snapshot, do not retry."""
+from fi_job_contract.exit_codes import EXIT_CODE_TO_OUTCOME, EXIT_ERROR, EXIT_INVALID_DATA, EXIT_NOT_READY, EXIT_OK, EXIT_PARTIAL_PUBLISH, EXIT_PARTIAL_REJECTED, EXIT_UNAVAILABLE, EXIT_USAGE
 
-EXIT_CODE_MAP: dict[str, str] = {
-    str(EXIT_OK): "success",
-    str(EXIT_ERROR): "error",
-    str(EXIT_NOT_READY): "not_ready_defer",
-    str(EXIT_UNAVAILABLE): "unavailable_retry",
-    str(EXIT_INVALID_DATA): "invalid_data_fail_fast",
-}
+EXIT_CODE_MAP: dict[str, str] = {str(code): outcome for code, outcome in EXIT_CODE_TO_OUTCOME.items()}
 
 
 class EtlError(Exception):
@@ -31,16 +14,16 @@ class EtlError(Exception):
     failure_kind: str = "error"
 
 
-class NotReady(EtlError):  # noqa: N818 -- named for what Airflow does about it, matching trellis
+class NotReady(EtlError):  # noqa: N818 -- named for what a scheduler does about it, matching trellis
     """Upstream data is not ready yet: an input was empty with `empty='fail'`, or a readiness check says the feed has
-    not landed. Deferring and running again may succeed without paging."""
+    not landed. Deferring/rescheduling and running again may succeed without paging."""
 
     exit_code: int = EXIT_NOT_READY
     failure_kind: str = "not_ready"
 
 
 class Unavailable(EtlError):  # noqa: N818 -- see NotReady
-    """A transient database, HTTP, or network failure. Airflow auto-retries with backoff when `retry_safe=True`."""
+    """A transient database, HTTP, or network failure before any write. Auto-retries with backoff."""
 
     exit_code: int = EXIT_UNAVAILABLE
     failure_kind: str = "unavailable"
@@ -63,3 +46,29 @@ class CheckFailed(InvalidData):
 
     exit_code: int = EXIT_INVALID_DATA
     failure_kind: str = "check_failed"
+
+
+class PartialPublishError(EtlError):
+    """One or more output sinks failed after an earlier write had already started. Fail fast and run `etl resume`."""
+
+    exit_code: int = EXIT_PARTIAL_PUBLISH
+    failure_kind: str = "partial_publish"
+
+
+__all__ = [
+    "EXIT_CODE_MAP",
+    "EXIT_ERROR",
+    "EXIT_INVALID_DATA",
+    "EXIT_NOT_READY",
+    "EXIT_OK",
+    "EXIT_PARTIAL_PUBLISH",
+    "EXIT_PARTIAL_REJECTED",
+    "EXIT_UNAVAILABLE",
+    "EXIT_USAGE",
+    "CheckFailed",
+    "EtlError",
+    "InvalidData",
+    "NotReady",
+    "PartialPublishError",
+    "Unavailable",
+]

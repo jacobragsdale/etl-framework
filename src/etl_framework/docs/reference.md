@@ -25,7 +25,7 @@ loop's modules; the Architecture tests list the import chain if it does. `main.p
 
 ```python
 Meta = etl.Meta(
-    owner=etl.Owner(team="Fixed Income Quant", primary="jacob", backup="zach", slack="#fi-etl-alerts", email=("fi-quant@example.com",)),
+    owner=etl.Owner(team="Fixed Income Quant", primary="fi-oncall", backup="fi-backup", slack="#fi-etl-alerts", email=("fi-quant@example.com",)),
     tier="standard",  # "critical" | "standard" | "best_effort"
     sla=etl.Sla(deadline=time(7, 30), timezone="America/New_York", warn_before_minutes=15),
     runbook=etl.Runbook(impact="...", upstream="...", steps=("...",), url=None),
@@ -34,11 +34,18 @@ Meta = etl.Meta(
     schedule="0 6 * * 1-5",
     retry_safe=None,  # None derives from Outputs; False prevents blind Airflow auto-retries
     blast_radius=(),
+    snapshot_mode="full",  # "full" | "on_failure" | "metadata_only": which runs keep Parquet frames
 )
 ```
 
 `Owner` requires a non-empty `team`, `primary`, and at least one of `slack` or `email`. `Runbook` requires a non-empty
 `impact`. `tier="critical"` jobs must also declare `sla` and non-empty `runbook.steps`.
+
+`snapshot_mode` says which runs keep their Parquet inputs and outputs in the snapshot; every run keeps `run.json` and
+`params.json`. `full` keeps them for every run. `on_failure` keeps them only for a run that failed (a check, the
+transform, or a publish, including a partial one), so `etl replay` and `etl resume` still work on failures, but a run
+that passed cannot be replayed or regressed. `metadata_only` keeps none, so no run can be replayed or resumed. In every
+mode, a run that is not ready (exit `3`) keeps none, so a polling run writes two small files.
 
 ## Rows (ADR 0001)
 
@@ -122,18 +129,22 @@ overlapping intervals unless `--again` and is `retry_safe=False`.
 ### `etl.HttpSink(row, *, destination, path, method="POST", idempotent=True, idempotency_header="Idempotency-Key", batch_size=1000, key=None)`
 
 Posts conformed records in JSON batches to a named `http` destination in `environments.toml`. When `idempotent=True`,
-attaches a deterministic SHA-256 `Idempotency-Key` header per `(job, output, interval, batch)` and sets
-`retry_safe=True`. When `idempotent=False`, forces `retry_safe=False` so Airflow never blindly auto-retries.
+attaches a content-addressed SHA-256 `Idempotency-Key` header per `(job, output, interval, batch, content_hash)` and sets
+`retry_safe=True`. When `idempotent=False`, forces `retry_safe=False` so schedulers never blindly auto-retry.
 
-## Structured exit codes
+## Unified exit codes (`fi-job-contract`)
 
-| Exit code | Exception / Failure kind | Airflow 3 action |
+Shared identically across `etl-framework`, `trellis`, and orchestrators (alongside phase-written JSON status to `JOB_STATUS_PATH` / `/dev/termination-log`):
+
+| Exit code | Exception / Failure kind | Orchestrator action |
 |---|---|---|
 | `0` | Success (`checked` or `published`) | Emit declared `produces` Assets. |
-| `1` | `EtlError` / unexpected code, config, usage error, or `partial` publish | Fail fast; inspect `run.json` or run `etl resume`. |
-| `2` | `etl.NotReady` (`empty="fail"` or readiness check) | Defer/reschedule cleanly without false-alarm paging. |
-| `3` | `etl.Unavailable` (transient DB/HTTP/network outage) | Auto-retry with exponential backoff when `retry_safe=True`. |
-| `4` | `etl.InvalidData` / `etl.CheckFailed` (bad upstream data, schema mismatch, check failed) | Fail fast, save snapshot + reasons, never retry. |
+| `1` | `EtlError` / unexpected code or config error | Fail fast; inspect `run.json`. |
+| `2` | CLI usage / bad arguments | Fail fast (standard POSIX/argparse). |
+| `3` | `etl.NotReady` (`empty="fail"` or readiness check) | Reschedule cleanly without false-alarm paging (payload-confirmed). |
+| `4` | `etl.Unavailable` (transient DB/HTTP/network outage before any write) | Auto-retry with backoff (payload-confirmed). |
+| `5` | `etl.InvalidData` / `etl.CheckFailed` (bad upstream data, schema mismatch, check failed) | Fail fast, save snapshot + reasons, never retry. |
+| `6` | `etl.PartialPublishError` (partial publish across sinks or batches) | Fail fast, alert immediately with `etl resume JOB RUN_ID`. |
 
 ## Alerting (`etl_framework.alerts`)
 
@@ -147,16 +158,16 @@ Cloud Agent triage; `EmailNotifier` sends plain-text + HTML via SMTP.
 
 | Command | Does |
 |---|---|
-| `etl run JOB --params FILE [--interval START..END] [--data DIR] [--label KEY=VALUE]... [--publish] [--again]` | Runs a job, saves its snapshot, publishes with `--publish`, dispatches configured alerts, and exits `0/1/2/3/4`. |
+| `etl run JOB --params FILE [--as-of YYYY-MM-DD \| --interval START..END] [--data DIR] [--label KEY=VALUE]... [--publish] [--again] [--snapshot-mode MODE]` | Runs a job, saves its snapshot, publishes with `--publish`, writes phase status, and exits `0..6`. `--snapshot-mode` overrides `Meta.snapshot_mode`. |
 | `etl replay JOB RUN_ID [--params FILE]` | Replays a saved run's inputs with current code; prints status, reasons and diffs as JSON. |
 | `etl resume JOB RUN_ID` | Finishes publishing a `partial` run from its saved snapshot. |
 | `etl regress JOB [--last N] [--label KEY=VALUE]... [--snapshots ROOT]` | Replays recent published runs and reports diffs as JSON (exits `1` if anything changed). |
-| `etl manifest [JOBS...] [--environments FILE] [--environment ENV] [--image IMAGE] [--output FILE]` | Exports deterministic `jobs-manifest.json` for Airflow 3 DAGs and Kustomize env/secret validation. |
+| `etl manifest [JOBS...] [--environments FILE] [--environment ENV] [--image IMAGE] [--repo REPO] [--output FILE]` | Exports deterministic flat v2 `manifest.json` (`fi-job-contract`) for orchestrators and Kustomize env/secret validation. |
 | `etl describe JOB` | Prints `meta`, `produces`, `retry_safe`, `params`, `inputs` and `outputs` as JSON. |
 | `etl list` | Prints every registered `etl_framework.jobs` entry point. |
 | `etl ddl JOB --dialect mssql\|oracle` | Prints `CREATE TABLE` for each SQL `Table` output. |
 | `etl ddl --ledger TABLE --dialect mssql\|oracle` | Prints `CREATE TABLE` and `CREATE INDEX` for the SQL ledger. |
-| `etl new repo REPO JOB [--dir DIR] [--index URL \| --framework-path PATH]` | Scaffolds a new job repo. |
+| `etl new repo REPO JOB [--dir DIR] [--index URL \| --framework-path PATH]` | Scaffolds a new job repo; with neither option, etl-framework comes from the index `ETL_PACKAGE_INDEX` names, else GitHub. |
 | `etl new job NAME` | Scaffolds a new job in the current repo. |
 | `etl sync` | Rewrites `AGENTS.md`'s etl-framework block and `.agents/skills/etl-*`. |
 | `etl docs [PAGE]` | Lists docs or prints one. |
@@ -164,11 +175,23 @@ Cloud Agent triage; `EmailNotifier` sends plain-text + HTML via SMTP.
 ## Settings and `environments.toml`
 
 Set `ETL_ENVIRONMENTS` (path or `package:file.toml`) and `ETL_ENVIRONMENT` (`dev`, `qa`, `prod`) to configure named
-sources (`mssql`, `oracle`, `file`, `http`, or `package.module:ClassName` adapters), destinations, and alerting with
-lazy `${VAR}` substitution from environment variables or Kustomize Secrets.
+sources (`mssql`, `oracle`, `file`, `http`, or `package.module:ClassName` adapters), destinations (the same, plus
+`mssql-table`, `trellis`'s spelling of `mssql`), and alerting with lazy `${VAR}` substitution from environment variables
+or Kustomize Secrets.
+
+The file is the same dialect `trellis` reads (`fi-job-contract` >= 0.2). The location is the one given on the command
+line (`etl manifest --environments`), else `FI_ENVIRONMENTS`, the platform's ConfigMap override, else
+`ETL_ENVIRONMENTS`; the section is `ETL_ENVIRONMENT`, else `FI_ENVIRONMENT`. An `[environments.<env>]` section may
+hold only `snapshot_root`, `sources`, `destinations`, `alerting`, `data`, `provider` and `providers`; any other key,
+such as a misspelling, fails with `ValueError` rather than being ignored.
+
+`etl manifest` sorts each `${VAR}` a job's sources, destinations and alerting use into `required_env_vars` (ConfigMap)
+or `required_secrets` (Secret), and fails closed: a variable is a Secret unless its name or key is provably safe (such
+as `*_HOST`, `*_PORT`, `*_ROOT`, or a `host` key) and neither carries a sensitive marker (`PWD`, `PASSWORD`, `DSN`,
+`TOKEN`, `KEY`, `CONN`, ...). So `${ORACLE_DSN}`, `${ORACLE_PWD}` and an unrecognised `${FOO}` are all Secrets.
 
 Legacy `ETL_DATABASES__NAME__*` environment variables remain fully supported alongside `ETL_SNAPSHOT_ROOT`,
-`ETL_LOG_LEVEL`, `ETL_LOG_FORMAT`, `ETL_GIT_SHA`, `AIRFLOW_CTX_TRY_NUMBER`, and `AIRFLOW_CTX_MAX_TRIES`.
+`ETL_LOG_LEVEL`, `ETL_LOG_FORMAT`, `ETL_GIT_SHA`, `JOB_STATUS_PATH`, `JOB_ATTEMPT`, and `JOB_MAX_ATTEMPTS`.
 
 ## Snapshot files
 
@@ -180,9 +203,12 @@ ETL_SNAPSHOT_ROOT/JOB/RUN_ID/
   outputs/NAME/upsert.parquet, insert_new.parquet, insert.parquet, delete_matching.parquet
 ```
 
+Parquet files are zstd-compressed (level 3) and written up to four at a time. They are left out of a run that is not
+ready and as `Meta.snapshot_mode` says; `run.json`'s `frames_saved` is then `false`.
+
 `run.json` records `run_id`, `job`, `module`, `version`, `git_sha`, `started_at`, `finished_at`, `interval`,
 `params_path`, `params_sha256`, `labels`, `data`, `replay_of`, `status`, `owner`, `tier`, `meta`, `exit_code`,
-`failure_kind`, `inputs`, `outputs`, `reasons`, `error`, and `publishes`.
+`failure_kind`, `frames_saved`, `inputs`, `outputs`, `reasons`, `error`, and `publishes`.
 
 ## Testing (`etl_framework.testing`)
 

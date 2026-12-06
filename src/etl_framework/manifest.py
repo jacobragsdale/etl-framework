@@ -1,90 +1,91 @@
 """Deployment and orchestration manifest export (`etl manifest`).
 
-Inspects a repo's jobs and emits a deterministic `jobs-manifest.json` split into two contracts:
-- `airflow`: Airflow 3 Asset URIs (`consumes` / `produces`), fallback cron schedule, `retry_safe` and retry policy,
-  exit-code mapping (`2=NotReady` defer, `3=Unavailable` retry, `4=InvalidData` fail-fast), and alerting targets.
-- `kubernetes`: container command/entrypoint and exact required non-secret env vars & secret names derived statically
-  from `environments.toml` (sources, destinations, and alerting notifiers) so Kustomize ConfigMaps and Secrets stay
-  accurate without hardcoding schedules in Kustomize."""
+Inspects a repo's jobs without opening any database or network connection and emits a flat, orchestrator-agnostic
+`manifest.json` conforming to `fi_job_contract.manifest` (schema v2).
+"""
 
-import json
 import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from fi_job_contract.manifest import DateArg, JobManifest, Partitioning, RepoManifest, dump_manifest
+
 from etl_framework import environments
 from etl_framework import job as jobs
 from etl_framework import meta as meta_mod
-from etl_framework.errors import EXIT_CODE_MAP
 from etl_framework.inputs import File, Http, Query
 from etl_framework.outputs import FileSink, HttpSink, ReplaceWhere, Table
 from etl_framework.storage import Root
 from etl_framework.version import VERSION
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 _INTERVAL_BIND = re.compile(r"(interval_start|interval_end|\{start|\{end)")
 
 
-def build_manifest(job_list: Sequence[jobs.Job], *, env: environments.Environment | None = None, image: str | None = None) -> dict[str, object]:
-    """Build a deterministic manifest dictionary for `job_list`."""
+def build_manifest(job_list: Sequence[jobs.Job], *, env: environments.Environment | None = None, image: str | None = None, repo: str | None = None) -> dict[str, object]:
+    """Build a deterministic flat v2 manifest dictionary for `job_list`."""
+    return build_repo_manifest(job_list, env=env, image=image, repo=repo).to_dict()
+
+
+def build_repo_manifest(job_list: Sequence[jobs.Job], *, env: environments.Environment | None = None, image: str | None = None, repo: str | None = None) -> RepoManifest:
+    """Build a typed `RepoManifest` for `job_list`."""
     ordered = sorted(job_list, key=lambda item: item.name)
-    return {"schema_version": SCHEMA_VERSION, "framework_version": VERSION, "environment": env.name if env is not None else None, "jobs": [_job_entry(item, env=env, image=image) for item in ordered]}
+    resolved_repo = repo or (jobs.repo_root(ordered[0].directory).name if ordered else "unknown")
+    return RepoManifest(
+        framework="etl-framework",
+        framework_version=VERSION,
+        repo=resolved_repo,
+        environment=env.name if env is not None else None,
+        jobs=tuple(_job_entry(item, env=env, image=image) for item in ordered),
+    )
 
 
-def export_manifest(
-    job_refs: Sequence[str] | None = None, *, environments_path: str | None = None, environment: str | None = None, image: str | None = None, output: Path | None = None
+def export_manifest(  # noqa: PLR0913 -- CLI export options are keyword-only
+    job_refs: Sequence[str] | None = None, *, environments_path: str | None = None, environment: str | None = None, image: str | None = None, repo: str | None = None, output: Path | None = None
 ) -> dict[str, object]:
     """Load jobs (explicit refs, or every installed `etl_framework.jobs` entry point), build their manifest, and
-    optionally write `jobs-manifest.json` atomically to `output`."""
+    optionally write `manifest.json` atomically to `output`. Without `environments_path` and `environment`, the
+    environments file comes from `FI_ENVIRONMENTS` or `ETL_ENVIRONMENTS`, its section from `ETL_ENVIRONMENT` or
+    `FI_ENVIRONMENT`."""
     refs = list(job_refs) if job_refs is not None and len(job_refs) > 0 else sorted(jobs.listed())
     loaded = [jobs.load(ref) for ref in refs]
-    env = environments.read(environments_path, environment) if environments_path is not None and environment is not None else None
-    manifest = build_manifest(loaded, env=env, image=image)
+    location, section = environments.locate(environments_path, environment)
+    env = environments.read(location, section) if location is not None and section is not None else None
+    manifest = build_repo_manifest(loaded, env=env, image=image, repo=repo)
     if output is not None:
-        Root.at(output).write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
-    return manifest
+        Root.at(output).write_bytes(dump_manifest(manifest).encode("utf-8"))
+    return manifest.to_dict()
 
 
-def _job_entry(job: jobs.Job, *, env: environments.Environment | None, image: str | None) -> dict[str, object]:
+def _job_entry(job: jobs.Job, *, env: environments.Environment | None, image: str | None) -> JobManifest:
     meta = job.meta
     retry_safe = meta_mod.effective_retry_safe(job.outputs, meta)
-    sources = _used_sources(job)
-    destinations = _used_destinations(job)
-    env_vars, secrets = _required_vars(sources, destinations, env=env)
-    command = ["etl", "run", job.name, "--params", f"jobs/{job.name}/params/default.json", "--publish"]
-    k8s: dict[str, object] = {
-        "command": command,
-        "interval_arg": "--interval" if _uses_interval(job) else None,
-        "sources": sources,
-        "destinations": destinations,
-        "required_env_vars": env_vars,
-        "required_secrets": secrets,
-    }
-    if image is not None:
-        k8s["image"] = image
-    alerting: dict[str, object] = {
-        "team": meta.owner.team if meta is not None else None,
-        "primary": meta.owner.primary if meta is not None else None,
-        "backup": meta.owner.backup if meta is not None else None,
-        "slack": meta.owner.slack if meta is not None else None,
-        "email": list(meta.owner.email) if meta is not None else [],
-        "tier": meta.tier if meta is not None else None,
-    }
-    return {
-        "job": job.name,
-        "module": job.module,
-        "meta": meta_mod.summary(meta),
-        "airflow": {
-            "consumes": list(meta.consumes) if meta is not None else [],
-            "produces": list(meta_mod.derived_produces(job.outputs, meta)),
-            "schedule": meta.schedule if meta is not None else None,
-            "retry_safe": retry_safe,
-            "retry_policy": ({"retries": 3, "retry_delay_seconds": 60, "exponential_backoff": True} if retry_safe else {"retries": 0, "retry_delay_seconds": 0, "exponential_backoff": False}),
-            "exit_codes": dict(EXIT_CODE_MAP),
-            "alerting": alerting,
-        },
-        "kubernetes": k8s,
-    }
+    sources = tuple(_used_sources(job))
+    destinations = tuple(_used_destinations(job))
+    env_vars, secrets = _required_vars(list(sources), list(destinations), env=env)
+    uses_interval = _uses_interval(job)
+    partitioning: Partitioning = meta.partitioning if (meta is not None and meta.partitioning is not None) else ("daily" if uses_interval else "none")
+    date_arg: DateArg | None = "--as-of" if partitioning == "daily" else None
+    return JobManifest(
+        name=job.name,
+        framework="etl-framework",
+        module=job.module,
+        image=image,
+        args=("run", job.name, "--params", f"jobs/{job.name}/params/default.json", "--publish"),
+        partitioning=partitioning,
+        date_arg=date_arg,
+        schedule=meta.schedule if meta is not None else None,
+        consumes=meta.consumes if meta is not None else (),
+        produces=meta_mod.derived_asset_refs(job.outputs, meta),
+        retry_safe=retry_safe,
+        compute_profile=meta.compute_profile if meta is not None else "small",
+        timeout_minutes=meta.timeout_minutes if meta is not None else None,
+        sources=sources,
+        destinations=destinations,
+        required_env_vars=tuple(env_vars),
+        required_secrets=tuple(secrets),
+        meta=meta_mod.to_meta_spec(meta, job.outputs) if meta is not None else None,
+    )
 
 
 def _used_sources(job: jobs.Job) -> list[str]:

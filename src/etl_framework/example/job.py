@@ -13,7 +13,7 @@ import etl_framework as etl
 from etl_framework.example.rows import Account, AccountActivity, DailyPosition, Trade
 
 Meta = etl.Meta(
-    owner=etl.Owner(team="Fixed Income Quant", primary="jacob", backup="zach", slack="#fi-etl-alerts", email=("fi-quant@example.com",)),
+    owner=etl.Owner(team="Fixed Income Quant", primary="fi-oncall", backup="fi-backup", slack="#fi-etl-alerts", email=("fi-quant@example.com",)),
     tier="standard",
     sla=etl.Sla(deadline=time(7, 30), timezone="America/New_York"),
     runbook=etl.Runbook(
@@ -21,7 +21,6 @@ Meta = etl.Meta(
         upstream="Depends on overnight trades and accounts extracts in the source database.",
         steps=("Inspect run.json in the snapshot folder for failing checks or NotReady inputs.", "Replay the run locally with `etl replay prices RUN_ID` to reproduce without touching production."),
     ),
-    consumes=("etl://source/dbo.trades", "etl://source/dbo.accounts"),
     schedule="0 6 * * 1-5",
 )
 

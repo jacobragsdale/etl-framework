@@ -8,6 +8,7 @@ from typing import Self, cast
 
 import httpx
 from builders import DAY, Price, make_job, params_file, prices
+from fi_job_contract.alerts import format_slack_payload
 from pydantic import SecretStr
 
 import etl_framework as etl
@@ -27,7 +28,7 @@ def _clock() -> datetime:
 def _sample_job(*, tier: etl.Tier = "critical", team: str = "Fixed Income Quant", retry_safe: bool | None = None) -> Job:
     base = make_job(write=etl.ReplaceWhere(interval="day"))
     meta = etl.Meta(
-        owner=etl.Owner(team=team, primary="jacob", backup="zach", slack="#fi-etl-alerts", email=("fi-quant@example.com",)),
+        owner=etl.Owner(team=team, primary="fi-oncall", backup="fi-backup", slack="#fi-etl-alerts", email=("fi-quant@example.com",)),
         tier=tier,
         sla=etl.Sla(deadline=time(7, 30), timezone="America/New_York"),
         runbook=etl.Runbook(
@@ -205,3 +206,22 @@ def test_runs_dispatch_never_alerts_on_local_fixture_dry_run_unless_opted_in(tmp
     runs.run(failing, GivenSettings(), runs.Request(params, DAY, folder), snapshot_root=root, alert_router=opt_in)
     assert len(mem.sent) == 1
     assert mem.sent[0].event == "check_failed"
+
+
+def test_alert_formats_through_fi_job_contract_with_resume_as_recovery_after_a_partial_publish() -> None:
+    partial = build_alert(_sample_job(), _record(status="partial", exit_code=EXIT_ERROR, error="db2 failed"), environment="prod", clock=_clock)
+    payload = partial.to_payload()
+    assert payload.recover_cmd == "etl resume prices 0193f200-0000-7000-8000-000000000099"
+    assert payload.owner is not None
+    assert payload.owner.team == "Fixed Income Quant"
+    assert payload.sla is not None
+    assert payload.sla.deadline == "07:30:00"
+    assert payload.runbook is not None
+    assert payload.runbook.steps == ("Check run.json", "Replay locally")
+    assert payload.blast_radius == ("trellis://sma/morning_run",)
+
+    slack = SlackNotifier(name="slack", webhook_url=SecretStr("https://hooks.slack.test/x")).build_payload(partial)
+    assert slack["blocks"] == format_slack_payload(payload)["blocks"]
+
+    failed = build_alert(_sample_job(), _record(exit_code=EXIT_ERROR, error="boom"), clock=_clock)
+    assert failed.to_payload().recover_cmd == "etl replay prices 0193f200-0000-7000-8000-000000000099"

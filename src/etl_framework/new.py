@@ -1,6 +1,7 @@
 """`etl new repo` and `etl new job`: a job repo, or a job in one, from the package's example and templates, so a new
 repo matches the etl-framework version that made it. A repo's package is `jobs`, each job a folder in it."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -15,13 +16,18 @@ _EXAMPLE = _PACKAGE / "example"
 _TEMPLATES = _PACKAGE / "templates" / "repo"
 _DOTTED = {"gitignore", "dockerignore", "env.example", "python-version", "pre-commit-config.yaml"}
 _REPO = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
+# PORT: at work, set ETL_PACKAGE_INDEX to the internal package index so a new repo never falls back to these GitHub URLs.
 _GIT = "https://github.com/jacobragsdale/etl-framework"
+_CONTRACT_GIT = "https://github.com/jacobragsdale/fi-job-contract.git"
+_CONTRACT_TAG = "v0.2.0"
+_INDEX_ENV = "ETL_PACKAGE_INDEX"
 
 
 def repo(path: Path, job_name: str, *, index: str | None, framework_path: Path | None, install: bool = True) -> Path:
     """A new repo at `path` with one job, its dependencies installed and git initialised; the first commit is the
     author's. etl-framework comes from `index`, from a checkout at `framework_path` installed editable, or, with
-    neither, from its GitHub repository at this version's tag. `install=False` leaves out `git init` and `uv sync`."""
+    neither, from the index `ETL_PACKAGE_INDEX` names, else from its GitHub repository at this version's tag.
+    `install=False` leaves out `git init` and `uv sync`."""
     _check_job_name(job_name)
     if path.exists():
         msg = f"{path} already exists: give a new folder"
@@ -32,6 +38,8 @@ def repo(path: Path, job_name: str, *, index: str | None, framework_path: Path |
     if index is not None and framework_path is not None:
         msg = "give --index or --framework-path, not both"
         raise ValueError(msg)
+    if index is None and framework_path is None:
+        index = os.environ.get(_INDEX_ENV, "").strip() or None
     path.mkdir(parents=True)
     for template in sorted(_TEMPLATES.rglob("*")):
         if template.is_dir() or "__pycache__" in template.parts:
@@ -40,9 +48,9 @@ def repo(path: Path, job_name: str, *, index: str | None, framework_path: Path |
         name = f".{relative.name}" if relative.name in _DOTTED else relative.name.removesuffix(".in")
         target = path / relative.parent / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(_render(template.read_text(encoding="utf-8"), path.name, job_name, _source(index, framework_path)), encoding="utf-8")
+        target.write_text(_render(template.read_text(encoding="utf-8"), path.name, job_name, _source(index, framework_path)), encoding="utf-8", newline="\n")
     (path / "jobs").mkdir()
-    (path / "jobs" / "__init__.py").write_text("", encoding="utf-8")
+    (path / "jobs" / "__init__.py").write_text("", encoding="utf-8", newline="\n")
     _copy_example(path / "jobs" / job_name, job_name)
     sync.write(path)
     if install:
@@ -68,7 +76,7 @@ def job(repo_path: Path, name: str, *, install: bool = True) -> Path:
     if header not in text:
         msg = f"{pyproject} has no {header.strip()} table to list the job in"
         raise ValueError(msg)
-    pyproject.write_text(text.replace(header, f'{header}{name} = "jobs.{name}.job"\n'), encoding="utf-8")
+    pyproject.write_text(text.replace(header, f'{header}{name} = "jobs.{name}.job"\n'), encoding="utf-8", newline="\n")
     if install:
         _run(["uv", "sync", "--quiet"], repo_path)
     return target
@@ -84,15 +92,16 @@ def _copy_example(target: Path, name: str) -> None:
     shutil.copytree(_EXAMPLE, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "ruff.toml"))
     for path in target.rglob("*"):
         if path.suffix in {".py", ".md"}:
-            path.write_text(path.read_text(encoding="utf-8").replace("etl_framework.example", f"jobs.{name}"), encoding="utf-8")
+            path.write_text(path.read_text(encoding="utf-8").replace("etl_framework.example", f"jobs.{name}"), encoding="utf-8", newline="\n")
 
 
 def _source(index: str | None, framework_path: Path | None) -> str:
     if index is not None:
-        return f'[[tool.uv.index]]\nname = "internal"\nurl = "{index}"\nexplicit = true\n\n[tool.uv.sources]\netl-framework = {{ index = "internal" }}\n'
+        return f'[[tool.uv.index]]\nname = "internal"\nurl = "{index}"\nexplicit = true\n\n[tool.uv.sources]\netl-framework = {{ index = "internal" }}\nfi-job-contract = {{ index = "internal" }}\n'
+    contract_source = f'fi-job-contract = {{ git = "{_CONTRACT_GIT}", tag = "{_CONTRACT_TAG}" }}'
     if framework_path is not None:
-        return f'[tool.uv.sources]\netl-framework = {{ path = "{framework_path.resolve().as_posix()}", editable = true }}\n'
-    return f'[tool.uv.sources]\netl-framework = {{ git = "{_GIT}", tag = "v{VERSION}" }}\n'
+        return f'[tool.uv.sources]\netl-framework = {{ path = "{framework_path.resolve().as_posix()}", editable = true }}\n{contract_source}\n'
+    return f'[tool.uv.sources]\netl-framework = {{ git = "{_GIT}", tag = "v{VERSION}" }}\n{contract_source}\n'
 
 
 def _render(text: str, repo_name: str, job_name: str, source: str) -> str:

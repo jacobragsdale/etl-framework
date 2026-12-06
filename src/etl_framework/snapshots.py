@@ -9,10 +9,16 @@
 
 It is written whole, under a hidden name renamed into place, before anything is written to a database, so a run that
 fails leaves what it read for a replay. After publishing, `run.json` is rewritten with each database's outcome. Inputs
-are stored as loaded, never derived frames: a replay runs the transform again on them, with the code of the day."""
+are stored as loaded, never derived frames: a replay runs the transform again on them, with the code of the day.
+
+The Parquet files are left out of a run that is not ready, and of runs that `Meta.snapshot_mode` says to keep light:
+`run.json` then says `"frames_saved": false`, and such a run neither replays nor resumes. A run in `on_failure` mode
+that fails while publishing adds its frames to its snapshot afterwards, so `etl resume` still finishes it."""
 
 import hashlib
 import uuid
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -25,9 +31,10 @@ from etl_framework.outputs import Changes, Delete, Range
 from etl_framework.params import Model
 from etl_framework.storage import Root
 
-type Status = Literal["failed", "checked", "published", "partial"]
+type Status = Literal["failed", "checked", "publishing", "published", "partial"]
 """`failed`: an error, or a reason not to write; `checked`: every check passed, and the run was not asked to publish;
-`published`: every database committed; `partial`: some committed and one failed, which `etl resume` finishes."""
+`publishing`: writes have started and have not yet completed; `published`: every sink committed; `partial`: some
+committed or partially wrote and one failed, which `etl resume` finishes."""
 
 
 class InputRecord(Model):
@@ -56,7 +63,7 @@ class OutputRecord(Model):
 
 
 class PublishRecord(Model):
-    status: Literal["committed", "failed"]
+    status: Literal["committed", "partial", "failed"]
     at: datetime
     counts: dict[str, dict[str, int]] = Field(default_factory=dict)
     """What the database counted, by output and operation."""
@@ -95,9 +102,12 @@ class RunRecord(Model):
     meta: dict[str, object] | None = None
     """Summary of `Meta` at run time (defaults to None so older snapshots still load)."""
     exit_code: int | None = None
-    """Structured scheduler exit code (0=ok, 1=error, 2=not_ready, 3=unavailable, 4=invalid_data/check_failed)."""
+    """Structured scheduler exit code (0=ok, 1=error, 2=usage, 3=not_ready, 4=unavailable, 5=invalid_data, 6=partial_publish)."""
     failure_kind: str | None = None
-    """Structured failure classification (`not_ready`, `unavailable`, `invalid_data`, `check_failed`, `error`, or None)."""
+    """Structured failure classification (`not_ready`, `unavailable`, `invalid_data`, `check_failed`, `partial_publish`, `error`, or None)."""
+    frames_saved: bool = True
+    """Whether the snapshot holds the run's Parquet inputs and outputs; False for a run not ready, and for a run its
+    `snapshot_mode` kept to `run.json` and `params.json`, which can be neither replayed nor resumed."""
 
     def parsed_interval(self) -> Interval | None:
         return Interval.parse(self.interval) if self.interval is not None else None
@@ -141,19 +151,23 @@ class Snapshot:
     def save_record(self, record: RunRecord) -> None:
         (self.root / "run.json").write_bytes(record.model_dump_json(indent=2).encode())
 
+    def save_frames(self, inputs: Mapping[str, pd.DataFrame], changes: Mapping[str, Changes]) -> None:
+        """Add a run's Parquet inputs and outputs to a snapshot saved without them, each file renamed into place."""
+        _write_frames(self.root, inputs, changes)
 
-def write(root: Root, record: RunRecord, params_json: str, inputs: dict[str, pd.DataFrame], changes: dict[str, Changes]) -> Snapshot:
+
+WRITERS = 4
+"""Parquet files a snapshot writes at once: enough to overlap the uploads to a remote root, few enough to bound memory."""
+
+
+def write(root: Root, record: RunRecord, params_json: str, inputs: Mapping[str, pd.DataFrame], changes: Mapping[str, Changes]) -> Snapshot:
     """Write a run's snapshot whole, and return it."""
     final = root / record.job / record.run_id
     staging = root / record.job / f".{record.run_id}.tmp"
     staging.make_dir()
     try:
         (staging / "params.json").write_bytes(params_json.encode())
-        for name, frame in inputs.items():
-            (staging / "inputs" / f"{name}.parquet").write_frame(frame)
-        for name, table in changes.items():
-            for operation, frame in table.frames().items():
-                (staging / "outputs" / name / f"{operation}.parquet").write_frame(frame)
+        _write_frames(staging, inputs, changes)
         (staging / "run.json").write_bytes(record.model_dump_json(indent=2).encode())
     except BaseException:
         if staging.exists():
@@ -161,6 +175,20 @@ def write(root: Root, record: RunRecord, params_json: str, inputs: dict[str, pd.
         raise
     staging.move_to(final)
     return Snapshot(final)
+
+
+def _write_frames(folder: Root, inputs: Mapping[str, pd.DataFrame], changes: Mapping[str, Changes]) -> None:
+    """Each input as `inputs/NAME.parquet` and each table's frames as `outputs/NAME/OPERATION.parquet`, up to `WRITERS`
+    at a time. The first write that fails raises, once the others have finished."""
+    files = [(folder / "inputs" / f"{name}.parquet", frame) for name, frame in inputs.items()]
+    files += [(folder / "outputs" / name / f"{operation}.parquet", frame) for name, table in changes.items() for operation, frame in table.frames().items()]
+    if not files:
+        return
+    for parent in {target.parent.path: target.parent for target, _ in files}.values():
+        parent.make_dir()
+    with ThreadPoolExecutor(max_workers=min(WRITERS, len(files)), thread_name_prefix="snapshot") as pool:
+        for written in [pool.submit(target.write_frame, frame) for target, frame in files]:
+            written.result()
 
 
 def output_record(database: str, table: str, write_mode: str, changes: Changes | None, *, sink_kind: Literal["table", "file", "http"] = "table") -> OutputRecord:

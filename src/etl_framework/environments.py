@@ -18,21 +18,23 @@ alerting notifiers/routes per environment (`dev`, `qa`, `prod`), with lazy `${VA
     kind = "file"
     root = "abfs://exports@firm.dfs.core.windows.net/daily"
 
-`${VAR}` is substituted lazily only when a source, destination, or notifier is actually opened, so unused secrets need
-not exist in a pod. `extract_env_vars` inspects `${VAR}` references statically without resolving them so `etl manifest`
-emits exact Kustomize ConfigMap and Secret requirements."""
+The reader, `${VAR}` substitution and secret classification are `fi_job_contract.environments` and
+`fi_job_contract.env_secrets`, shared with `trellis`: a section with an unknown key is refused, and `FI_ENVIRONMENTS`
+overrides `ETL_ENVIRONMENTS`. `${VAR}` is substituted lazily only when a source, destination, or notifier is actually
+opened, so unused secrets need not exist in a pod. `extract_env_vars` inspects `${VAR}` references statically without
+resolving them so `etl manifest` emits exact Kustomize ConfigMap and Secret requirements; it fails closed, so a
+variable it cannot prove safe is a Secret."""
 
 import importlib
-import importlib.resources
 import os
-import re
-import tomllib
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self, cast
 
+from fi_job_contract.env_secrets import extract_env_vars
+from fi_job_contract.environments import FI_ENVIRONMENT_ENV, read_environment_section, resolve_environments_location, substitute_env_vars
 from pydantic import SecretStr, ValidationError
 
 from etl_framework.alerts import AlertPolicy, AlertRoute, AlertRouter, EmailNotifier, Notifier, SlackNotifier
@@ -40,11 +42,16 @@ from etl_framework.databases import Database, MssqlDatabase, OracleDatabase
 from etl_framework.settings import MssqlSettings, OracleSettings
 from etl_framework.sources.http import HttpSource, HttpSourceConfig, build_client
 
-_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_SOURCE_KINDS = frozenset({"mssql", "oracle", "file", "http"})
-_DEST_KINDS = frozenset({"file", "http", "mssql", "oracle"})
+ETL_ENVIRONMENTS_ENV = "ETL_ENVIRONMENTS"
+ETL_ENVIRONMENT_ENV = "ETL_ENVIRONMENT"
 _NOTIFIER_KINDS = frozenset({"slack", "email"})
-_SECRET_HINTS = ("SECRET", "PASSWORD", "PWD", "TOKEN", "KEY", "WEBHOOK", "CONNECTION_STRING", "AUTH", "CREDENTIAL")
+_MSSQL_KINDS = frozenset({"mssql", "mssql-table"})
+"""`mssql-table` is the legacy `trellis` spelling of `mssql`, accepted so one `environments.toml` serves both."""
+
+substitute = substitute_env_vars
+"""Replace `${VAR}` in strings lazily from `environ` (default `os.environ`); a missing variable raises `LookupError`."""
+
+__all__ = ["Environment", "RuntimeEnvironment", "extract_env_vars", "locate", "open_adapter", "read", "substitute"]
 
 
 @dataclass(frozen=True)
@@ -64,129 +71,32 @@ class Environment:
         return str(substitute(self.snapshot_root, where=f"{self.file} [environments.{self.name}] snapshot_root"))
 
 
-def read(location: str, environment: str, *, relative_to: Path | None = None) -> Environment:
-    """Read section `environment` from `location` (a filesystem path or `package:file.toml`)."""
-    text, where = _text(location, relative_to)
-    try:
-        parsed: object = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
-        msg = f"{where} is not valid TOML: {error}"
-        raise ValueError(msg) from error
-    if not isinstance(parsed, dict):
-        msg = f"{where}: top-level TOML must be a table"
-        raise TypeError(msg)
-    environments = parsed.get("environments", {})
-    if not isinstance(environments, dict) or environment not in environments:
-        available = sorted(str(k) for k in environments) if isinstance(environments, dict) else []
-        msg = f"{where} has no environment {environment!r}: it has {available or 'none'}; set ETL_ENVIRONMENT to one of them"
-        raise LookupError(msg)
-    section = environments[environment]
-    if not isinstance(section, dict):
-        msg = f"{where} [environments.{environment}] must be a table"
-        raise TypeError(msg)
-
-    raw_snapshot = section.get("snapshot_root")
-    if raw_snapshot is not None and not isinstance(raw_snapshot, str):
-        msg = f"{where} [environments.{environment}] snapshot_root must be a string"
-        raise TypeError(msg)
-
-    sources = _read_named_tables(section.get("sources", {}), where=f"{where} [environments.{environment}.sources]", allowed=_SOURCE_KINDS)
-    destinations = _read_named_tables(section.get("destinations", {}), where=f"{where} [environments.{environment}.destinations]", allowed=_DEST_KINDS)
-    raw_alerting = section.get("alerting", {})
-    if not isinstance(raw_alerting, dict):
-        msg = f"{where} [environments.{environment}.alerting] must be a table"
-        raise TypeError(msg)
-    alerting = {str(k): v for k, v in raw_alerting.items()}
-    return Environment(name=environment, file=where, snapshot_root=raw_snapshot, sources=sources, destinations=destinations, alerting=alerting)
-
-
-def _read_named_tables(raw: object, *, where: str, allowed: frozenset[str]) -> dict[str, dict[str, object]]:
-    if not isinstance(raw, dict):
-        msg = f"{where} must be a table"
-        raise TypeError(msg)
-    result: dict[str, dict[str, object]] = {}
-    for name, definition in raw.items():
-        if not isinstance(definition, dict):
-            msg = f"{where}.{name}: must be a table with a string 'kind'"
-            raise TypeError(msg)
-        entry = {str(k): v for k, v in definition.items()}
-        kind = entry.get("kind")
-        if not isinstance(kind, str):
-            msg = f"{where}.{name}: must be a table with a string 'kind'"
-            raise TypeError(msg)
-        if kind not in allowed and ":" not in kind:
-            msg = f"{where}.{name}: kind {kind!r} is none of {sorted(allowed)}, nor an adapter class as package.module:ClassName"
-            raise ValueError(msg)
-        result[str(name)] = entry
-    return result
-
-
-def _text(location: str, relative_to: Path | None) -> tuple[str, str]:
-    package, colon, resource = location.partition(":")
-    if colon and resource and not Path(location).drive and "/" not in package and "\\" not in package:
-        try:
-            return importlib.resources.files(package).joinpath(resource).read_text(encoding="utf-8"), location
-        except (ModuleNotFoundError, FileNotFoundError) as error:
-            msg = f"ETL_ENVIRONMENTS={location}: there is no {resource} in package {package}: is it installed?"
-            raise FileNotFoundError(msg) from error
-    path = Path(location)
-    if not path.is_absolute() and relative_to is not None:
-        path = relative_to / path
-    if not path.exists():
-        msg = f"ETL_ENVIRONMENTS={location}: there is no {path}"
-        raise FileNotFoundError(msg)
-    return path.read_text(encoding="utf-8"), str(path)
-
-
-def substitute(value: object, *, where: str, environ: Mapping[str, str] | None = None) -> object:
-    """Replace `${VAR}` in strings lazily from `environ` (default `os.environ`); missing variables raise `LookupError`."""
+def locate(location: str | None = None, environment: str | None = None, *, environ: Mapping[str, str] | None = None) -> tuple[str | None, str | None]:
+    """The environments file and section to use: each as given, else from the environment. The file is
+    `FI_ENVIRONMENTS` (a ConfigMap override) before `ETL_ENVIRONMENTS`; the section is `ETL_ENVIRONMENT`, else
+    `FI_ENVIRONMENT`. Empty values count as unset."""
     env = os.environ if environ is None else environ
-    if isinstance(value, str):
-
-        def replace_var(found: re.Match[str]) -> str:
-            var_name = found.group(1)
-            if var_name not in env:
-                msg = f"{where} needs ${{{var_name}}}, which is not set in the environment"
-                raise LookupError(msg)
-            return env[var_name]
-
-        return _VARIABLE.sub(replace_var, value)
-    if isinstance(value, Mapping):
-        return {str(k): substitute(v, where=where, environ=env) for k, v in value.items()}
-    if isinstance(value, list):
-        return [substitute(item, where=where, environ=env) for item in value]
-    return value
+    found = resolve_environments_location(location, env_var_names=(ETL_ENVIRONMENTS_ENV,), environ=env)
+    if environment is None or not environment.strip():
+        environment = next((value.strip() for name in (ETL_ENVIRONMENT_ENV, FI_ENVIRONMENT_ENV) if (value := env.get(name)) is not None and value.strip()), None)
+    return found, environment
 
 
-def extract_env_vars(value: object) -> tuple[set[str], set[str]]:
-    """Statically inspect a config tree for `${VAR}` references without resolving them.
-    Returns `(env_vars, secret_vars)` partitioned by key/variable naming hints."""
-    env_vars: set[str] = set()
-    secret_vars: set[str] = set()
+def read(location: str, environment: str, *, relative_to: Path | None = None) -> Environment:
+    """Read section `environment` from `location` (a filesystem path or `package:file.toml`).
 
-    def walk(node: object, *, key_path: str = "") -> None:
-        if isinstance(node, str):
-            for match in _VARIABLE.finditer(node):
-                var = match.group(1)
-                if _is_secret(var, key_path):
-                    secret_vars.add(var)
-                else:
-                    env_vars.add(var)
-        elif isinstance(node, Mapping):
-            for k, v in node.items():
-                walk(v, key_path=f"{key_path}.{k}" if key_path else str(k))
-        elif isinstance(node, list):
-            for item in node:
-                walk(item, key_path=key_path)
-
-    walk(value)
-    return env_vars, secret_vars
-
-
-def _is_secret(var_name: str, key_path: str) -> bool:
-    upper_var = var_name.upper()
-    upper_key = key_path.upper()
-    return any(hint in upper_var or hint in upper_key for hint in _SECRET_HINTS)
+    The section may hold only the keys `etl-framework` and `trellis` share (`snapshot_root`, `sources`,
+    `destinations`, `alerting`, `data`, `provider`, `providers`): any other, such as a misspelled one, raises
+    `ValueError`. `etl-framework` uses the first four."""
+    raw = read_environment_section(location, environment, relative_to=relative_to, label=ETL_ENVIRONMENTS_ENV, env_var_hint=ETL_ENVIRONMENT_ENV)
+    return Environment(
+        name=raw.name,
+        file=raw.file,
+        snapshot_root=raw.snapshot_root,
+        sources={name: dict(entry) for name, entry in raw.sources.items()},
+        destinations={name: dict(entry) for name, entry in raw.destinations.items()},
+        alerting=dict(raw.alerting),
+    )
 
 
 def open_adapter(kind: str, config: dict[str, object], *, where: str) -> AbstractContextManager[object]:
@@ -232,8 +142,8 @@ class RuntimeEnvironment:
         values = cast("dict[str, object]", substitute(raw, where=where, environ=self._environ))
         kind = str(values["kind"])
         try:
-            if kind == "mssql":
-                db: Database = MssqlDatabase(name, MssqlSettings.model_validate(values))
+            if kind in _MSSQL_KINDS:
+                db: Database = MssqlDatabase(name, MssqlSettings.model_validate({**values, "kind": "mssql"}))
             elif kind == "oracle":
                 db = OracleDatabase(name, OracleSettings.model_validate(values))
             elif ":" in kind:

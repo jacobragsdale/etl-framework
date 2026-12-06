@@ -20,8 +20,9 @@ Rules to keep:
   `Changes`. Non-SQL outputs use `FileSink` (Parquet/CSV/JSON/Excel) or `HttpSink` (`idempotent=True|False`).
 - Every `Decimal` column names its `Precision`, every `datetime` column its `Zone`; in a frame, datetimes are UTC.
 - Every input (`Query`, `File`, `Http`) names `empty="fail"` or `empty="allow"`.
-- Exit codes: `0` success, `1` unexpected/config error or partial publish, `2` `NotReady` (defer cleanly), `3`
-  `Unavailable` (retry if `retry_safe=True`), `4` `InvalidData`/`CheckFailed` (fail fast).
+- Exit codes (`fi-job-contract`): `0` success, `1` unexpected/config error, `2` CLI usage, `3` `NotReady` (reschedule
+  cleanly), `4` `Unavailable` (retry), `5` `InvalidData`/`CheckFailed` (fail fast), `6` `PartialPublish` (fail fast,
+  run `etl resume`). Phase status is written to `JOB_STATUS_PATH` / `/dev/termination-log`.
 - Every dataset has a file in the job's `tests/fixture/`, and `fixture.json` gives the fixture's interval.
 
 Commands:

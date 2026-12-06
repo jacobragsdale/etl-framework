@@ -410,6 +410,7 @@ name = "etl-framework"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "fi-job-contract" },
     { name = "grimp" },
     { name = "httpx" },
     { name = "mssql-python" },
@@ -438,6 +439,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "fi-job-contract", git = "https://github.com/jacobragsdale/fi-job-contract.git?tag=v0.2.0" },
     { name = "grimp", specifier = ">=3.19" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "mssql-python", specifier = ">=1.17.0" },
@@ -463,6 +465,11 @@ dev = [
     { name = "ruff", specifier = "==0.17.4" },
     { name = "ty", specifier = "==0.0.99" },
 ]
+
+[[package]]
+name = "fi-job-contract"
+version = "0.2.0"
+source = { git = "https://github.com/jacobragsdale/fi-job-contract.git?tag=v0.2.0#cdcd0c0248ea3b71d6599a241fef6b6c7655aebe" }
 
 [[package]]
 name = "filelock"

@@ -2,71 +2,68 @@
 
 A job exports `Meta = etl.Meta(...)` alongside `Params`, `Inputs`, `Outputs` and `transform`. The framework validates
 its completeness in Architecture tests, records its owner and tier in every snapshot's `run.json`, includes its runbook
-in Slack and Email alerts, and exports its Airflow 3 Asset URIs, fallback schedule and retry safety in `etl manifest`."""
+in alerts, and exports its flat orchestrator-agnostic manifest in `etl manifest`."""
 
 from datetime import time
 from typing import Annotated, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, field_validator, model_validator
+from fi_job_contract.assets import AssetRef, normalize_asset_name, parse_declared_asset, table_asset_uri, validate_asset_uri
+from fi_job_contract.manifest import ComputeProfile, Partitioning
+from fi_job_contract.meta import MetaSpec, OwnerSpec, RunbookSpec, SlaSpec, Tier
+from pydantic import Field, model_validator
 
 from etl_framework.outputs import Append, InsertNew, Manual, Outputs, Replace, ReplaceWhere, Table, Upsert
 from etl_framework.params import Model
 
-type Tier = Literal["critical", "standard", "best_effort"]
+type SnapshotMode = Literal["full", "on_failure", "metadata_only"]
+"""What a run's snapshot keeps besides `run.json` and `params.json`: `full`, the Parquet inputs and outputs of every run
+that loaded them; `on_failure`, only those of a run that failed, its checks or its publish; `metadata_only`, none. A run
+that is not ready keeps none in every mode."""
 
 
 class Owner(Model):
     """Who owns the job and where operational alerts go."""
 
     team: str
-    """Owning team name, e.g. 'Fixed Income Quant'."""
+    """Owning team name, e.g. 'Contoso Quant'."""
     primary: str
     """Primary on-call owner (handle, name, or email)."""
     backup: str | None = None
     """Backup owner when primary is unavailable."""
     slack: str | None = None
-    """Slack channel or handle for operational alerts, e.g. '#fi-etl-alerts'."""
+    """Slack channel or handle for operational alerts, e.g. '#contoso-etl-alerts'."""
     email: tuple[str, ...] = ()
     """Email addresses or distribution lists for operational alerts."""
 
     @model_validator(mode="after")
     def _complete(self) -> Owner:
-        if not self.team.strip():
-            msg = "Owner.team must not be empty"
-            raise ValueError(msg)
-        if not self.primary.strip():
-            msg = "Owner.primary must not be empty"
-            raise ValueError(msg)
-        has_slack = self.slack is not None and bool(self.slack.strip())
-        if not has_slack and not self.email:
-            msg = "Owner must declare at least one alert target: slack, email, or both"
-            raise ValueError(msg)
+        self.to_spec()  # `OwnerSpec` holds the rules: a team, a primary and at least one alert target
         return self
 
     def label(self) -> str:
-        return f"{self.team} ({self.primary})"
+        return self.to_spec().label()
+
+    def to_spec(self) -> OwnerSpec:
+        return OwnerSpec(team=self.team, primary=self.primary, backup=self.backup, slack=self.slack, email=self.email)
 
 
 class Sla(Model):
-    """Expected completion deadline, used by Airflow 3 SLA callbacks and alerting."""
+    """Expected completion deadline, used by freshness watchdogs and alerting."""
 
     deadline: time
     """Wall-clock deadline in `timezone`, e.g. `time(7, 30)` or `'07:30'`."""
     timezone: str = "America/New_York"
     """IANA time zone for `deadline`."""
-    warn_before_minutes: Annotated[int, Field(ge=0)] = 15
+    warn_before_minutes: int = 15
     """Minutes before `deadline` to emit an `sla_warning` alert if the job has not succeeded."""
 
-    @field_validator("timezone")
-    @classmethod
-    def _valid_zone(cls, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as error:
-            msg = f"Sla.timezone {value!r} is not an IANA time zone, such as 'America/New_York' or 'UTC'"
-            raise ValueError(msg) from error
-        return value
+    @model_validator(mode="after")
+    def _complete(self) -> Sla:
+        self.to_spec()  # `SlaSpec` holds the rules: an IANA time zone and a warning that is not negative
+        return self
+
+    def to_spec(self) -> SlaSpec:
+        return SlaSpec(deadline=self.deadline.isoformat(), timezone=self.timezone, warn_before_minutes=self.warn_before_minutes)
 
 
 class Runbook(Model):
@@ -81,13 +78,13 @@ class Runbook(Model):
     url: str | None = None
     """Optional link to an extended runbook page."""
 
-    @field_validator("impact")
-    @classmethod
-    def _non_empty_impact(cls, value: str) -> str:
-        if not value.strip():
-            msg = "Runbook.impact must describe the business impact if the job is late or fails"
-            raise ValueError(msg)
-        return value
+    @model_validator(mode="after")
+    def _complete(self) -> Runbook:
+        self.to_spec()  # `RunbookSpec` holds the rule: an impact that is not empty
+        return self
+
+    def to_spec(self) -> RunbookSpec:
+        return RunbookSpec(impact=self.impact, upstream=self.upstream, steps=self.steps, url=self.url)
 
 
 class Meta(Model):
@@ -98,41 +95,74 @@ class Meta(Model):
     runbook: Runbook
     sla: Sla | None = None
     consumes: tuple[str, ...] = ()
-    """Airflow 3 Asset URIs this job waits on before running."""
+    """Logical asset names or RFC 3986 URIs this job waits on before running."""
     produces: tuple[str, ...] = ()
-    """Additional Airflow 3 Asset URIs beyond those auto-derived from `Outputs` sinks."""
+    """Additional logical asset names or RFC 3986 URIs beyond those auto-derived from `Outputs` sinks."""
     schedule: str | None = None
-    """Optional cron expression (fallback for `AssetOrTimeSchedule`, or standalone time schedule)."""
+    """Optional 5-field cron expression (mutually exclusive with `consumes` in v1; put deadlines in `sla`)."""
     retry_safe: bool | None = None
-    """None derives safety from declared `Outputs`; set `False` to prevent blind Airflow auto-retries."""
+    """None derives safety from declared `Outputs`; set `False` to prevent automatic retries."""
+    compute_profile: ComputeProfile = "small"
+    """Logical compute size mapped by the infrastructure repo's pod template."""
+    timeout_minutes: Annotated[int, Field(gt=0)] | None = None
+    """Per-run execution timeout in minutes; None uses the profile default."""
+    partitioning: Partitioning | None = None
+    """Explicit `'daily'` or `'none'`; None infers from whether the job uses an interval or date scope."""
     blast_radius: tuple[str, ...] = ()
-    """Known downstream consumers or Asset URIs affected when this job fails or misses SLA."""
+    """Known downstream consumers or logical assets affected when this job fails or misses SLA."""
+    snapshot_mode: SnapshotMode = "full"
+    """`full` keeps every run's Parquet frames; `on_failure` keeps them only for a failed run, so a run that passed cannot
+    be replayed; `metadata_only` keeps none, so no run can be replayed or resumed."""
+
+    @model_validator(mode="after")
+    def _validate_orchestration(self) -> Meta:
+        if self.schedule is not None and self.consumes:
+            msg = "Meta cannot set both schedule and consumes; use schedule (cron) OR consumes (assets), and put deadlines in Meta.sla"
+            raise ValueError(msg)
+        for item in (*self.consumes, *self.produces):
+            parse_declared_asset(item)
+        return self
 
 
 JobMeta = Meta
 
 
-def derived_produces(outputs_cls: type[Outputs], meta: Meta | None = None) -> tuple[str, ...]:
-    """Deterministic Airflow 3 Asset URIs produced by a job: auto-derived from `Outputs` plus any explicit `meta.produces`."""
-    uris: list[str] = []
-    for sink in outputs_cls.declared().values():
-        uri = sink_asset_uri(sink)
-        if uri not in uris:
-            uris.append(uri)
+def derived_asset_refs(outputs_cls: type[Outputs], meta: Meta | None = None) -> tuple[AssetRef, ...]:
+    """Deterministic logical `AssetRef(name, uri)` list produced by a job."""
+    refs: list[AssetRef] = []
+    seen_names: set[str] = set()
+    for attr_name, sink in outputs_cls.declared().items():
+        ref = sink_asset_ref(attr_name, sink)
+        if ref.name not in seen_names:
+            refs.append(ref)
+            seen_names.add(ref.name)
     if meta is not None:
-        for uri in meta.produces:
-            if uri not in uris:
-                uris.append(uri)
-    return tuple(uris)
+        for item in meta.produces:
+            ref = parse_declared_asset(item)
+            if ref.name not in seen_names:
+                refs.append(ref)
+                seen_names.add(ref.name)
+    return tuple(refs)
+
+
+def derived_produces(outputs_cls: type[Outputs], meta: Meta | None = None) -> tuple[str, ...]:
+    """Deterministic RFC 3986 Asset URIs produced by a job: auto-derived from `Outputs` plus `meta.produces`."""
+    return tuple(ref.uri for ref in derived_asset_refs(outputs_cls, meta))
+
+
+def sink_asset_ref(attr_name: str, sink: object) -> AssetRef:
+    uri = sink_asset_uri(sink)
+    raw = f"{sink.target.database}_{sink.target.table}".lower() if isinstance(sink, Table) else attr_name.lower()
+    return AssetRef(name=normalize_asset_name(raw), uri=uri)
 
 
 def sink_asset_uri(sink: object) -> str:
-    """Default Airflow 3 Asset URI for a declared output sink."""
+    """Default neutral RFC 3986 Asset URI for a declared output sink."""
     if isinstance(sink, Table):
-        return f"etl://{sink.target.database}/{sink.target.table}"
+        return table_asset_uri(sink.target.database, sink.target.table)
     uri_fn = getattr(sink, "asset_uri", None)
     if callable(uri_fn):
-        return str(uri_fn())
+        return validate_asset_uri(str(uri_fn()))
     msg = f"cannot derive Asset URI for output sink {type(sink).__name__}"
     raise TypeError(msg)
 
@@ -152,7 +182,7 @@ def sink_retry_safe(sink: object) -> bool:
 
 
 def effective_retry_safe(outputs_cls: type[Outputs], meta: Meta | None = None) -> bool:
-    """Effective Airflow auto-retry safety: explicit `False` always wins; otherwise derived from all declared outputs."""
+    """Effective auto-retry safety: explicit `False` always wins; otherwise derived from all declared outputs."""
     if meta is not None and meta.retry_safe is False:
         return False
     sinks = list(outputs_cls.declared().values())
@@ -163,9 +193,37 @@ def effective_retry_safe(outputs_cls: type[Outputs], meta: Meta | None = None) -
     return all(sink_retry_safe(sink) for sink in sinks)
 
 
+def to_meta_spec(meta: Meta, outputs_cls: type[Outputs]) -> MetaSpec:
+    blast = meta.blast_radius or tuple(ref.name for ref in derived_asset_refs(outputs_cls, meta))
+    return MetaSpec(owner=meta.owner.to_spec(), tier=meta.tier, sla=meta.sla.to_spec() if meta.sla is not None else None, runbook=meta.runbook.to_spec(), blast_radius=blast)
+
+
 def summary(meta: Meta | None) -> dict[str, object] | None:
     """JSON-serializable summary of `Meta` for `run.json`."""
     if meta is None:
         return None
     dumped: dict[str, object] = dict(meta.model_dump(mode="json"))
     return dumped
+
+
+__all__ = [
+    "AssetRef",
+    "ComputeProfile",
+    "JobMeta",
+    "Literal",
+    "Meta",
+    "Owner",
+    "Partitioning",
+    "Runbook",
+    "Sla",
+    "SnapshotMode",
+    "Tier",
+    "derived_asset_refs",
+    "derived_produces",
+    "effective_retry_safe",
+    "sink_asset_ref",
+    "sink_asset_uri",
+    "sink_retry_safe",
+    "summary",
+    "to_meta_spec",
+]

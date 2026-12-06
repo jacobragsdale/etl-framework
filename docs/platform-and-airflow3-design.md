@@ -1,6 +1,6 @@
 # Platform architecture and Airflow 3 orchestration
 
-`etl-framework` is the firm-wide Python Jobs Framework co-owned with Zach and Richard. It runs containerized batch jobs on Airflow 3 and AKS (Azure Kubernetes Service) alongside Richard's Kustomize deployments repo, connects upstream and downstream of `trellis` morning optimization runs, and converges with `trellis` on the shared `fi-data` and `fi-datasets` layer.
+`etl-framework` is the firm-wide Python Jobs Framework co-owned by the data platform and infrastructure teams. It runs containerized batch jobs on Airflow 3 and AKS (Azure Kubernetes Service) alongside the infrastructure team's Kustomize deployments repo, connects upstream and downstream of `trellis` morning optimization runs, and converges with `trellis` on the shared `fi-data` and `fi-datasets` layer.
 
 This document explains how `etl-framework` fits into the firm's scheduling, deployment, alerting, and data platform architecture, and records the design boundaries and open tradeoffs. For job-authoring syntax, see [Reference](../src/etl_framework/docs/reference.md); for core package design history, see [The etl-framework design](design.md) and [ADR 0001](adr/0001-pandas-with-arrow-backed-columns.md).
 
@@ -8,187 +8,164 @@ This document explains how `etl-framework` fits into the firm's scheduling, depl
 
 Every job repo exports a deterministic `jobs-manifest.json` via `etl manifest`, and one central Airflow 3 DAG factory (~150 lines) reads every repo's manifest to generate uniform `KubernetesPodOperator` DAGs. Job authors never write Airflow DAG Python, never hand-wire `Asset` triggers, and never copy-paste retry or Slack callbacks across repos.
 
-### How `etl manifest` feeds the central Airflow 3 DAGs repo
+### How `etl manifest` / `trellis manifest` feeds the central Airflow 3.4+ DAGs repo
 
-Running `uv run etl manifest --environments fi_datasets:environments.toml --environment prod --image ACR_IMAGE --output jobs-manifest.json` inspects every registered `etl_framework.jobs` entry point without opening any database or network connection. Each job entry emits two sections:
+Running `uv run etl manifest --environments fi_datasets:environments.toml --environment prod --image ACR_IMAGE@sha256:... --output manifest.json` (or the identical `trellis manifest`) inspects every registered entry point without opening any database or network connection and emits a flat, orchestrator-agnostic `manifest.json` conforming to `fi-job-contract` (`schema_version = "2"`).
 
-- `airflow`: `consumes` and `produces` Asset URIs (with `produces` auto-derived from `Outputs` sinks such as `etl://warehouse/daily_positions`, `file://exports/daily.parquet`, or `http://downstream/ingest`, plus any explicit `Meta.produces`), optional fallback `schedule`, derived `retry_safe` and `retry_policy`, the structured `exit_codes` map, and `alerting` owner/channel metadata.
-- `kubernetes`: exact container `command`, whether the job takes `--interval`, used `sources` and `destinations`, and exact `required_env_vars` and `required_secrets` extracted statically from `${VAR}` references in `environments.toml`.
+All Airflow-specific code stays strictly quarantined in the central Airflow DAGs repo (~200 lines); `fi-job-contract`, `etl-framework`, `trellis`, and job repos contain zero Airflow imports or `AIRFLOW_*` environment variables.
 
-In CI, each job repo publishes `jobs-manifest.json` (committed or synced into the central Airflow DAGs repo under `manifests/<repo>.json`) alongside its container image push.
+### Central Airflow 3.4+ DAG factory blueprint (`fi-job-contract` + AKS KPO)
 
-### Central Airflow 3 DAG factory (~150 lines)
+Baseline: **Airflow >= 3.4.0** (pluggable `ExceptionRetryPolicy` + `RetryAction.RESCHEDULE`, `durable=True`, native Asset Partitions) and **`apache-airflow-providers-cncf-kubernetes >= 11.1.0`** (fixes vanished-pod re-entry handling).
 
-The blueprint below generates one Airflow 3 DAG per job from `manifests/*.json`, wiring `Asset` / `AssetAll` / `AssetOrTimeSchedule`, exit-code recovery (`2=NotReady` defer, `3=Unavailable` retry only when `retry_safe=True`, `4=InvalidData` fail fast), SLA warning callbacks, and structured alerting:
+- **Unified exit codes + phase-written `/dev/termination-log` (`JOB_STATUS_PATH`):** `0=ok`, `1=error`, `2=usage`, `3=not_ready` (reschedule), `4=unavailable` (retry), `5=invalid_data` (fail fast), `6=partial_publish` (fail fast + `recover_cmd`), `7=partial_rejected` (Trellis: succeed + warn). Soft actions (`3`, `4`, `7`) fire **only** when confirmed by a matching JSON `TerminationStatus` payload.
+- **Pure pod failure classification:** `fi_job_contract.classify_pod` handles AKS bare-pod 404 vanishes, `DisruptionTarget`, `Evicted` without `DisruptionTarget` (ephemeral-storage fail fast), `OOMKilled`, `ImagePullBackOff`, and `SIGTERM` cleanly before checking exit codes.
+- **Explicit daily business-date partitions:** Computed in `America/New_York` from `fi_job_contract.BusinessCalendar` (US bond-market holidays) and passed via `--as-of YYYY-MM-DD`, avoiding Airflow 3's zero-length cron `data_interval` and UTC date drift.
+- **Container args without program name:** Dockerfiles keep `ENTRYPOINT ["tini", "--", "etl"]` (or `trellis`), so KPO passes `arguments=entry.args` (starting with `"run"`) and never overrides `cmds`.
+- **Alerting & freshness safety net:** Production omits `[alerting]` from `environments.toml`; task-level `on_failure_callback` + a 5-minute Morning Freshness Watchdog DAG (using `fi_job_contract` formatters) + one external heartbeat handle every failure including OOMKills, evictions, missed upstream assets, and `trellis` runs.
 
 ```python
-"""Central Airflow 3 DAG factory for etl-framework jobs.
+"""Central Airflow 3.4+ DAG factory for etl-framework and trellis repos.
 
-Reads deterministic `manifests/*.json` exported by `etl manifest` and registers one
-KubernetesPodOperator DAG per job with Asset wiring, exit-code recovery, and SLA alerts.
+Reads flat v2 `manifests/*.json` via `fi_job_contract.load_manifest` and isolates each repo manifest so a single
+malformed file never disables other repos' DAGs.
 """
 
 from __future__ import annotations
 
-import json
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from airflow.exceptions import AirflowFailException, AirflowRescheduleException
+from airflow.exceptions import AirflowException
 from airflow.models.dag import DAG
+from airflow.providers.cncf.kubernetes.exceptions import PodNotFoundException
 from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
-from airflow.sdk import Asset, AssetAll
-from airflow.timetables.assets import AssetOrTimeSchedule
-from airflow.timetables.trigger import CronTriggerTimetable
-from kubernetes.client import models as k8s
+from airflow.sdk import Asset, AssetAll, ExceptionRetryPolicy, RetryAction, RetryRule
+from fi_job_contract import BusinessCalendar, JobManifest, PodState, classify_pod, load_manifest
 
-MANIFEST_DIR = Path(os.environ.get("ETL_MANIFEST_DIR", "/opt/airflow/dags/manifests"))
-DEFAULT_NAMESPACE = os.environ.get("ETL_K8S_NAMESPACE", "etl-jobs")
-NOT_READY_RESCHEDULE_S = 300  # 5 minutes between Control-M / upstream readiness checks
+MANIFEST_DIR = Path(os.environ.get("JOB_MANIFEST_DIR", "/opt/airflow/dags/manifests"))
+TEMPLATE_DIR = Path(os.environ.get("POD_TEMPLATE_DIR", "/opt/airflow/pod-templates"))
+DEFAULT_NAMESPACE = os.environ.get("JOB_K8S_NAMESPACE", "fi-jobs")
+CALENDAR = BusinessCalendar(timezone="America/New_York")
 
 
-class EtlPodOperator(KubernetesPodOperator):
-    """KubernetesPodOperator that maps etl-framework structured exit codes to Airflow 3 actions.
+class JobNotReady(AirflowException): ...
 
-    Exit code contract:
-      0 -> success (Airflow emits declared `outlets` Assets)
-      2 -> NotReady (reschedule/defer cleanly without failing or paging)
-      3 -> Unavailable (raise standard exception so Airflow retries if retry_safe=True)
-      4 -> InvalidData / CheckFailed (AirflowFailException: fail immediately, never retry)
-      1 -> Unexpected runtime/config error (AirflowFailException: fail immediately, never retry)
-    """
 
-    def __init__(self, *, retry_safe: bool, job_entry: dict[str, Any], **kwargs: Any) -> None:
+class JobUnavailable(AirflowException): ...
+
+
+class PodDisruptedSafe(AirflowException): ...
+
+
+class JobFailed(AirflowException): ...
+
+
+RETRY_POLICY = ExceptionRetryPolicy(
+    rules=[
+        RetryRule(JobNotReady, RetryAction.RESCHEDULE, retry_delay=timedelta(minutes=5), reschedule_timeout=timedelta(hours=4)),
+        RetryRule([JobUnavailable, PodDisruptedSafe], RetryAction.RETRY, retry_delay=timedelta(minutes=2)),
+        RetryRule(JobFailed, RetryAction.FAIL),
+    ]
+)
+
+
+def _pod_state_from_v1(remote_pod: Any, container_name: str) -> PodState:
+    status = getattr(remote_pod, "status", None)
+    conditions = getattr(status, "conditions", None) or []
+    disruption = any(c.type == "DisruptionTarget" and c.status == "True" for c in conditions)
+    cs = next((s for s in (getattr(status, "container_statuses", None) or []) if s.name == container_name), None)
+    waiting = getattr(getattr(cs, "state", None), "waiting", None)
+    terminated = getattr(getattr(cs, "state", None), "terminated", None)
+    return PodState(
+        disruption_target=disruption,
+        pod_reason=getattr(status, "reason", None),
+        waiting_reason=getattr(waiting, "reason", None),
+        terminated_reason=getattr(terminated, "reason", None),
+        exit_code=getattr(terminated, "exit_code", None),
+        termination_message=getattr(terminated, "message", None),
+    )
+
+
+class JobPodOperator(KubernetesPodOperator):
+    def __init__(self, *, retry_safe: bool, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.retry_safe = retry_safe
-        self.job_entry = job_entry
 
-    def execute(self, context: dict[str, Any]) -> Any:
+    def trigger_reentry(self, context: dict[str, Any], event: dict[str, Any]) -> Any:
         try:
-            return super().execute(context)
-        except Exception as error:
-            code = _extract_exit_code(error)
-            if code == 2:
-                # Reschedule without consuming a retry slot or firing a failure alert.
-                reschedule_at = datetime.now(ZoneInfo("UTC")) + timedelta(seconds=NOT_READY_RESCHEDULE_S)
-                raise AirflowRescheduleException(reschedule_at) from error
-            if code == 3 and self.retry_safe:
-                # Transient outage on an idempotent job: let Airflow retry with exponential backoff.
-                raise
-            # Exit codes 4 (InvalidData/CheckFailed), 1 (runtime error), or 3 on non-retry_safe job:
-            # fail fast without retrying.
-            raise AirflowFailException(f"etl job failed permanently with exit_code={code}") from error
+            return super().trigger_reentry(context, event)
+        except PodNotFoundException as error:
+            verdict = classify_pod(PodState(vanished=True), retry_safe=self.retry_safe)
+            exc_cls = PodDisruptedSafe if verdict.action == "retry" else JobFailed
+            raise exc_cls(verdict.reason) from error
+
+    def cleanup(self, pod: Any, remote_pod: Any, xcom_result: Any = None, context: Any = None) -> None:
+        verdict = classify_pod(_pod_state_from_v1(remote_pod, self.base_container_name), retry_safe=self.retry_safe)
+        try:
+            super().cleanup(pod=pod, remote_pod=remote_pod, xcom_result=xcom_result, context=context)
+        except AirflowException as error:
+            if verdict.action == "succeed_warn":
+                return  # exit 7 (trellis partial_rejected): succeed + emit warning alert via callback
+            if verdict.action == "reschedule":
+                raise JobNotReady(verdict.reason) from error
+            if verdict.action == "retry":
+                exc_cls = JobUnavailable if verdict.category == "unavailable" else PodDisruptedSafe
+                raise exc_cls(verdict.reason) from error
+            raise JobFailed(verdict.reason) from error
 
 
-def _extract_exit_code(error: BaseException) -> int:
-    # KubernetesPodOperator attaches the pod's container termination exit code on AirflowException.
-    for attr in ("exit_code", "returncode"):
-        if isinstance(val := getattr(error, attr, None), int):
-            return val
-    text = str(error)
-    for code in (2, 3, 4, 1):
-        if f"exit code {code}" in text.lower() or f"returncode {code}" in text.lower():
-            return code
-    return 1
-
-
-def _build_schedule(airflow_cfg: dict[str, Any]) -> Any:
-    consumes = [Asset(uri) for uri in airflow_cfg.get("consumes", [])]
-    cron = airflow_cfg.get("schedule")
-    if consumes and cron:
-        return AssetOrTimeSchedule(timetable=CronTriggerTimetable(cron, timezone="America/New_York"), assets=AssetAll(*consumes))
-    if consumes:
-        return AssetAll(*consumes)
-    return cron  # cron string or None (manual trigger only)
-
-
-def _sla_warning_callback(job_entry: dict[str, Any]) -> Any:
-    """Emit a structured sla_warning alert when a run approaches or passes Meta.sla.deadline."""
-
-    def _callback(context: dict[str, Any]) -> None:
-        meta = job_entry.get("meta") or {}
-        sla = meta.get("sla")
-        if not sla:
-            return
-        # Call the firm's shared webhook helper or run `etl` alert helper with event="sla_warning"
-        # and the exact owner/runbook/blast_radius fields from job_entry["meta"].
-        _post_sla_warning(job_entry, dag_run=context.get("dag_run"))
-
-    return _callback
-
-
-def _post_sla_warning(job_entry: dict[str, Any], *, dag_run: Any) -> None:
-    # Implemented in the central Airflow repo using etl_framework.alerts.SlackNotifier / EmailNotifier.
-    _ = (job_entry, dag_run)
-
-
-def _build_env_from(job_name: str, k8s_cfg: dict[str, Any]) -> list[k8s.V1EnvFromSource]:
-    """Reference Kustomize-managed ConfigMap and ExternalSecret for this job."""
-    sources: list[k8s.V1EnvFromSource] = []
-    if k8s_cfg.get("required_env_vars"):
-        sources.append(k8s.V1EnvFromSource(config_map_ref=k8s.V1ConfigMapEnvSource(name=f"etl-{job_name}-config")))
-    if k8s_cfg.get("required_secrets"):
-        sources.append(k8s.V1EnvFromSource(secret_ref=k8s.V1SecretEnvSource(name=f"etl-{job_name}-secrets")))
-    return sources
-
-
-def _make_dag(repo_name: str, entry: dict[str, Any]) -> DAG:
-    job_name = entry["job"]
-    airflow_cfg = entry["airflow"]
-    k8s_cfg = entry["kubernetes"]
-    meta = entry.get("meta") or {}
-    retry_safe = bool(airflow_cfg["retry_safe"])
-    retry_policy = airflow_cfg["retry_policy"]
-    produces = [Asset(uri) for uri in airflow_cfg.get("produces", [])]
-
-    dag_id = f"etl__{repo_name}__{job_name}"
-    default_args = {
-        "owner": (meta.get("owner") or {}).get("team", "unknown"),
-        "retries": retry_policy["retries"] if retry_safe else 0,
-        "retry_delay": timedelta(seconds=retry_policy["retry_delay_seconds"]),
-        "retry_exponential_backoff": retry_policy["exponential_backoff"],
-    }
+def _make_dag(repo: str, job: JobManifest) -> DAG:
+    produces = [Asset(name=ref.name, uri=ref.uri) for ref in job.produces]
+    consumes = [Asset(name=item) if "://" not in item else Asset(uri=item) for item in job.consumes]
+    schedule: Any = AssetAll(*consumes) if consumes else job.schedule
+    dag_id = f"{job.framework.split('-')[0]}__{repo}__{job.name}"
+    timeout_min = job.timeout_minutes or 30
+    args = list(job.args)
+    if job.date_arg == "--as-of":
+        args.extend(["--as-of", "{{ params.as_of or macros.ds }}"])
 
     with DAG(
         dag_id=dag_id,
-        schedule=_build_schedule(airflow_cfg),
+        schedule=schedule,
         start_date=datetime(2026, 1, 1, tzinfo=ZoneInfo("America/New_York")),
         catchup=False,
         max_active_runs=1,
-        default_args=default_args,
-        tags=["etl-framework", repo_name, f"tier:{meta.get('tier', 'unset')}"],
+        params={"as_of": None},
+        default_args={"owner": job.meta.owner.team if job.meta else "unknown", "retries": 2, "retry_policy": RETRY_POLICY},
+        tags=[job.framework, repo, f"tier:{job.meta.tier if job.meta else 'unset'}"],
     ) as dag:
-        cmd = list(k8s_cfg["command"])
-        if k8s_cfg.get("interval_arg"):
-            cmd.extend([k8s_cfg["interval_arg"], "{{ data_interval_start.strftime('%Y-%m-%d') }}..{{ data_interval_end.strftime('%Y-%m-%d') }}"])
-
-        EtlPodOperator(
-            task_id=job_name,
-            name=f"etl-{job_name}".replace("_", "-"),
+        JobPodOperator(
+            task_id=job.name,
+            name=f"job-{job.name}".replace("_", "-"),
             namespace=DEFAULT_NAMESPACE,
-            image=k8s_cfg.get("image", f"acr.firm.internal/{repo_name}:latest"),
-            arguments=cmd,
-            env_from=_build_env_from(job_name, k8s_cfg),
-            env_vars={"AIRFLOW_CTX_TRY_NUMBER": "{{ task_instance.try_number }}", "AIRFLOW_CTX_MAX_TRIES": "{{ task_instance.max_tries + 1 }}"},
+            pod_template_file=str(TEMPLATE_DIR / f"{job.compute_profile}.yaml"),
+            image=job.image or f"contoso.azurecr.io/{repo}@sha256:pinned-in-ci",
+            arguments=args,
+            active_deadline_seconds=timeout_min * 60,
+            execution_timeout=timedelta(minutes=timeout_min + 5),
+            startup_timeout_seconds=600,
+            deferrable=True,
+            durable=True,
+            on_finish_action="delete_pod",
             outlets=produces,
-            retry_safe=retry_safe,
-            job_entry=entry,
-            on_failure_callback=_sla_warning_callback(entry),
+            retry_safe=job.retry_safe,
             get_logs=True,
-            is_delete_operator_pod=True,
         )
     return dag
 
 
 for manifest_path in sorted(MANIFEST_DIR.glob("*.json")):
-    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    repo_stem = manifest_path.stem
-    for job_entry in payload.get("jobs", []):
-        dag = _make_dag(repo_stem, job_entry)
-        globals()[dag.dag_id] = dag
+    try:
+        repo_manifest = load_manifest(manifest_path.read_bytes())
+        for job_entry in repo_manifest.jobs:
+            dag = _make_dag(repo_manifest.repo, job_entry)
+            globals()[dag.dag_id] = dag
+    except Exception:  # Isolate malformed manifests so one repo never wipes out other DAGs
+        continue
 ```
 
 Every behavior in the factory is driven strictly by `jobs-manifest.json`. Adding a job to a repo adds an Airflow 3 DAG automatically on the next manifest sync, with zero custom DAG code.
@@ -241,22 +218,22 @@ Migrating hundreds of legacy Control-M jobs onto Airflow 3 happens incrementally
 `etl-framework` bridges Control-M cleanly without custom Airflow sensors or false-alarm paging:
 
 1. The downstream `etl-framework` job declares a cron `schedule` in `Meta` (for example `"0 6 * * 1-5"`) and either sets `empty="fail"` on the Control-M-fed input or writes an explicit readiness check in `check()` / `transform()` that raises `etl.NotReady("Control-M extract not complete for trade_date")`.
-2. When the container runs before Control-M finishes, `etl run` saves a lightweight snapshot (`failure_kind="not_ready"`) and exits with code `2`.
-3. `AlertRouter` suppresses `not_ready` alerts while deferring (unless `sla_risk=True` or `notify_not_ready_after_attempt` is crossed), so on-call engineers are not paged for normal vendor jitter.
-4. `EtlPodOperator` catches exit code `2` and raises `AirflowRescheduleException`, freeing the worker slot and re-running after 5 minutes.
+2. When the container runs before Control-M finishes, `etl run` saves a lightweight snapshot (`failure_kind="not_ready"`), writes `phase="done", outcome="not_ready", exit_code=3` to `/dev/termination-log`, and exits with code `3`.
+3. `JobPodOperator` classifies the pod via `fi_job_contract.classify_pod` and raises `JobNotReady`; Airflow 3.4's native `ExceptionRetryPolicy` (`RetryAction.RESCHEDULE`) reschedules cleanly every 5 minutes without paging.
+4. The Morning Freshness Watchdog DAG emits `sla_warning` if the job hasn't published by `Meta.sla.deadline - warn_before_minutes`.
 5. Once the upstream Control-M job migrates onto Airflow 3 and emits an Asset URI, the downstream job adds that URI to `Meta.consumes` and drops or relaxes its cron fallback — with zero changes to `transform()` or SQL.
 
-## Boundary with Richard's Kustomize deployments repo
+## Boundary with the infrastructure team's Kustomize deployments repo
 
-Separation of concerns between job repos, Richard's Kustomize deployments repo, and the central Airflow 3 DAGs repo prevents drift and eliminates duplicated schedules:
+Separation of concerns between job repos, the infrastructure team's Kustomize deployments repo, and the central Airflow 3 DAGs repo prevents drift and eliminates duplicated schedules:
 
 | Concern | Source of truth | Why |
 |---|---|---|
 | Job logic, rows, SQL, `Meta`, Assets, schedule | Job repo (`jobs/JOB/job.py`) | Lives next to the code and is verified by Architecture & Conformance tests. |
 | Orchestration graph, DAGs, Assets, retries, SLA callbacks | Central Airflow 3 DAGs repo (generated from `jobs-manifest.json`) | Schedules and Asset dependencies belong strictly in Airflow 3, never hardcoded in Kustomize `CronJob`s. |
-| K8s namespaces, RBAC, ServiceAccounts, ConfigMaps, ExternalSecrets, Pod resources, network policies | Richard's Kustomize deployments repo (`base/` + `overlays/dev|qa|prod/`) | Platform infrastructure, secret binding (Azure Key Vault / ExternalSecrets), and AKS resource limits stay centrally reviewed and audited. |
+| K8s namespaces, RBAC, ServiceAccounts, ConfigMaps, ExternalSecrets, Pod resources, network policies | the infrastructure team's Kustomize deployments repo (`base/` + `overlays/dev|qa|prod/`) | Platform infrastructure, secret binding (Azure Key Vault / ExternalSecrets), and AKS resource limits stay centrally reviewed and audited. |
 
-The `kubernetes` section of `jobs-manifest.json` acts as the machine-verifiable contract between job repos and Richard's Kustomize repo. Because `etl manifest` statically walks `environments.toml` for every source, destination, and alerting notifier a job touches, CI can diff `kubernetes.required_env_vars` and `kubernetes.required_secrets` against the Kustomize `ConfigMap` and `ExternalSecret` templates for `etl-<job>-config` and `etl-<job>-secrets`. Missing or stale keys fail CI before deployment instead of crashing pods at 06:00.
+The `kubernetes` section of `jobs-manifest.json` acts as the machine-verifiable contract between job repos and the infrastructure team's Kustomize repo. Because `etl manifest` statically walks `environments.toml` for every source, destination, and alerting notifier a job touches, CI can diff `kubernetes.required_env_vars` and `kubernetes.required_secrets` against the Kustomize `ConfigMap` and `ExternalSecret` templates for `etl-<job>-config` and `etl-<job>-secrets`. Missing or stale keys fail CI before deployment instead of crashing pods at 06:00. The split uses `fi_job_contract.env_secrets` (v0.2), shared with `trellis`, and fails closed: any `${VAR}` not provably safe by name or key (for example `${ORACLE_DSN}`, `${ORACLE_PWD}`, or an unrecognised `${FOO}`) lands in `required_secrets`, so a mistake over-protects a value instead of leaking it into a ConfigMap. A deployment may point every framework at one file with `FI_ENVIRONMENTS` (and `FI_ENVIRONMENT`), which `etl-framework` honours ahead of `ETL_ENVIRONMENTS`; the shared reader refuses an unknown key in an `[environments.<env>]` section.
 
 ## Alerting and Cloud Agent triage architecture
 
@@ -265,9 +242,9 @@ Alerting lives inside `etl-framework` core (`etl_framework.alerts`), configured 
 ### Routing and noise suppression
 
 - **Local dev and dry runs never page production:** `AlertPolicy.suppress_dry_run = True` ensures runs without `--publish` or runs with `--data` fixtures emit zero external alerts unless explicitly opted in.
-- **Transient retries stay quiet:** When Airflow retries an `Unavailable` (exit code `3`) failure on a `retry_safe=True` job (`AIRFLOW_CTX_TRY_NUMBER < AIRFLOW_CTX_MAX_TRIES`), `AlertRouter` suppresses the intermediate failure and fires only if retries are exhausted. Non-`retry_safe` jobs alert immediately on exit code `3`.
-- **Early Control-M deferrals stay quiet:** Exit code `2` (`NotReady`) is suppressed until `sla_risk=True` or `notify_not_ready_after_attempt` is reached.
-- **Hard failures and check failures fire immediately:** Exit code `4` (`InvalidData` / `CheckFailed`), exit code `1` (unexpected error / partial publish), and `sla_warning` route immediately by `tier` (`critical`, `standard`, `best_effort`), owning `team`, and `event` to `SlackNotifier` and `EmailNotifier`.
+- **Transient retries stay quiet:** When `Unavailable` (exit code `4`) is retried, orchestrator-boundary alerting stays quiet until retries are exhausted (and in-job alerting under Control-M / local runs honors `JOB_ATTEMPT < JOB_MAX_ATTEMPTS`).
+- **Early Control-M deferrals stay quiet:** Exit code `3` (`NotReady`) reschedules quietly until the Morning Freshness Watchdog crosses `sla.deadline - warn_before_minutes`.
+- **Hard failures, partial publishes, and check failures fire immediately:** Exit code `5` (`InvalidData` / `CheckFailed`), exit code `6` (`PartialPublish`), exit code `1` (unexpected error), `OOMKilled`, and `sla_warning` route immediately by `tier`, owning `team`, and `event`.
 
 ### Structured payload for automated Cloud Agent triage
 
@@ -307,11 +284,11 @@ We deliberately leave the long-term date model undecided for now so existing `In
 - **Option 1 (Dual convenience, one core primitive):** Keep `Interval` as the core primitive in `etl-framework` and add `--as-of YYYY-MM-DD` as syntactic sugar on `etl run` that constructs the 1-day `Interval(date, date + 1d)` and exposes `inputs.as_of_date` (or `interval.start.date()`) when the interval is a single UTC day. `fi-datasets` adapters bind `:as_of_date` from single-day intervals and reject multi-day/sub-day intervals explicitly.
 - **Option 2 (Typed run scope union):** Model a job's declared scope as `Scope = IntervalScope | AsOfDateScope | Unscoped`, enforced at contract read time so a job declares exactly which one it accepts.
 
-Option 1 is lowest friction and preserves full backwards compatibility; we will decide after porting the first wave of `fi-datasets` jobs and CSC / Zach migrations.
+Option 1 is lowest friction and preserves full backwards compatibility; we will decide after porting the first wave of `fi-datasets` jobs and CSC / quant teams migrations.
 
-## The Ricky test and lightweight adoption
+## The thirty-line test and lightweight adoption
 
-A firm-wide framework fails if a quant or analyst with a 30-line script (or Zach migrating an R/C++ batch job, or CSC shipping a citizen-dev scheduled extract) faces 200 lines of enterprise boilerplate. "The Ricky Test" is our bar: a simple job must stay roughly 30 lines in one `job.py`, run on a fixture in under a second with zero database setup, and still get exact typing, snapshots, replay, alerting, and Airflow 3 manifest generation for free.
+A firm-wide framework fails if a quant or analyst with a 30-line script (or a quant migrating an R/C++ batch job, or CSC shipping a citizen-dev scheduled extract) faces 200 lines of enterprise boilerplate. "The thirty-line test" is our bar: a simple job must stay roughly 30 lines in one `job.py`, run on a fixture in under a second with zero database setup, and still get exact typing, snapshots, replay, alerting, and Airflow 3 manifest generation for free.
 
 Here is a complete, production-ready `best_effort` job that passes every Architecture and Conformance test:
 
@@ -330,7 +307,7 @@ class CurvePoint(etl.Row):
 
 
 Meta = etl.Meta(
-    owner=etl.Owner(team="Fixed Income Quant", primary="ricky", slack="#fi-quant-alerts"),
+    owner=etl.Owner(team="Fixed Income Quant", primary="fi-oncall", slack="#fi-quant-alerts"),
     tier="best_effort",
     runbook=etl.Runbook(impact="Intraday curve monitor uses yesterday's marks."),
     schedule="30 7 * * 1-5",
@@ -356,6 +333,6 @@ def transform(inputs: Inputs, params: Params) -> Outputs:
     return Outputs(curve=df)
 ```
 
-Notice what the author did not have to write: no HTTP retry loops, no Parquet atomic temp-file renames, no Arrow schema boilerplate, no Airflow DAG file, no Kustomize env-var spreadsheet, and no Slack webhook formatting. Yet the job gets Arrow-backed exact decimals, exit code `2` deferral if the rates API is late, exit code `3` automatic retry on transient HTTP 503s, atomic Parquet writes with a sidecar ledger, deterministic replay, and automatic registration in `jobs-manifest.json`.
+Notice what the author did not have to write: no HTTP retry loops, no Parquet atomic temp-file renames, no Arrow schema boilerplate, no Airflow DAG file, no Kustomize env-var spreadsheet, and no Slack webhook formatting. Yet the job gets Arrow-backed exact decimals, exit code `3` rescheduling if the rates API is late, exit code `4` automatic retry on transient HTTP 503s, atomic Parquet writes with a sidecar ledger, deterministic replay, and automatic registration in flat v2 `manifest.json`.
 
 For non-critical tiers (`standard` and `best_effort`), `Meta` requires only `owner` (team, primary, and Slack or email), `tier`, and a one-line `runbook.impact`. Strict SLA deadlines and step-by-step runbooks are enforced by Architecture tests only when `tier="critical"`, keeping adoption fast for small scripts while holding tier-1 morning jobs to production standards.

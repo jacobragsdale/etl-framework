@@ -312,11 +312,10 @@ class FileSink:
         return False
 
     def asset_uri(self) -> str:
-        if "://" in self.target.path:
-            return self.target.path
-        if self.target.destination is not None:
-            return f"file://{self.target.destination}/{self.target.path.lstrip('/')}"
-        return f"file://{self.target.path.lstrip('/')}"
+        """Logical RFC 3986 asset URI with template placeholders removed."""
+        label = self._name or _clean_asset_segment(self.target.path)
+        dest = self.target.destination or "local"
+        return f"fi://file/{dest}/{label}"
 
     def __set_name__(self, owner: type, name: str) -> None:
         if not IDENTIFIER.match(name):
@@ -376,7 +375,9 @@ class HttpSink:
         return not self.target.idempotent
 
     def asset_uri(self) -> str:
-        return f"http://{self.target.destination}/{self.target.path.lstrip('/')}"
+        """Logical RFC 3986 asset URI with template placeholders removed."""
+        label = self._name or _clean_asset_segment(self.target.path)
+        return f"fi://http/{self.target.destination}/{label}"
 
     def __set_name__(self, owner: type, name: str) -> None:
         if not IDENTIFIER.match(name):
@@ -426,6 +427,12 @@ def _validate_key(where: str, row: type[Row], key: tuple[str, ...] | None) -> No
     if nullable := [row.column(name).name for name in key if row.column(name).nullable]:
         msg = f"{where}: its key's columns may not be null, but {nullable} are `| None`"
         raise ValueError(msg)
+
+
+def _clean_asset_segment(path: str) -> str:
+    cleaned = re.sub(r"\{[^}]*\}", "", path)
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", cleaned).strip("_.-").lower()
+    return cleaned or "output"
 
 
 def _validate_file_target(target: FileTarget) -> None:

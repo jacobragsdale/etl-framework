@@ -106,19 +106,21 @@ def publish_file(publication: Publication, name: str, target: FileTarget, change
 
 
 def publish_http(publication: Publication, name: str, target: HttpTarget, changes: Changes, *, destination: HttpDestination) -> PublishRecord:
-    """Publish a `HttpSink` output in batches with deterministic `Idempotency-Key` headers when declared idempotent."""
+    """Publish a `HttpSink` output in batches with content-addressed `Idempotency-Key` headers when declared idempotent."""
+    sent = 0
+    batches_sent = 0
     try:
         with timed(log, "published http", output=name, destination=target.destination) as fields:
             frame = changes.insert if changes.insert is not None else target.row.empty()
             path = target.resolve_path(publication.interval)
             records = _frame_to_json_records(frame)
             batches = [records[idx : idx + target.batch_size] for idx in range(0, len(records), target.batch_size)] or [[]]
-            sent = 0
             for batch_index, batch in enumerate(batches):
                 headers = dict(destination.headers)
                 if target.idempotent:
                     scope = str(publication.interval) if publication.interval is not None else publication.run_id
-                    token = hashlib.sha256(f"{publication.job}:{name}:{scope}:{batch_index}".encode()).hexdigest()
+                    content_hash = hashlib.sha256(json.dumps(batch, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+                    token = hashlib.sha256(f"{publication.job}:{name}:{scope}:{batch_index}:{content_hash}".encode()).hexdigest()
                     headers[target.idempotency_header] = token
                 body = {
                     "job": publication.job,
@@ -130,11 +132,14 @@ def publish_http(publication: Publication, name: str, target: HttpTarget, change
                 }
                 _send_http_batch(destination, target.method, path, headers=headers, body=body, output=name)
                 sent += len(batch)
+                batches_sent += 1
             fields["rows"] = sent
             fields["batches"] = len(batches)
     except Exception as error:
         log.exception("could not publish http sink %s", name)
-        return PublishRecord(status="failed", at=publication.clock(), error=f"{type(error).__name__}: {error}")
+        status = "partial" if batches_sent > 0 else "failed"
+        counts = {name: {"sent": sent}} if batches_sent > 0 else {}
+        return PublishRecord(status=status, at=publication.clock(), counts=counts, error=f"{type(error).__name__}: {error}")
     return PublishRecord(status="committed", at=publication.clock(), counts={name: {"sent": sent}})
 
 

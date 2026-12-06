@@ -66,28 +66,31 @@ webhook_url = "${SLACK_WEBHOOK_URL}"
     assert stdout_bytes == first_bytes
 
     data = json.loads(first_bytes.decode("utf-8"))
-    assert data["schema_version"] == "1"
+    assert data["schema_version"] == "2"
+    assert data["contract_version"] == 1
+    assert data["framework"] == "etl-framework"
     assert data["environment"] == "prod"
     assert len(data["jobs"]) == 1
     entry = data["jobs"][0]
-    assert entry["airflow"]["consumes"] == ["etl://source/dbo.trades", "etl://source/dbo.accounts"]
-    assert entry["airflow"]["produces"] == ["etl://warehouse/daily_positions", "etl://warehouse/account_activity"]
-    assert entry["airflow"]["schedule"] == "0 6 * * 1-5"
-    assert entry["airflow"]["retry_safe"] is True
-    assert entry["airflow"]["retry_policy"]["retries"] == 3
-    assert entry["airflow"]["exit_codes"]["2"] == "not_ready_defer"
-    assert entry["airflow"]["exit_codes"]["3"] == "unavailable_retry"
-    assert entry["airflow"]["exit_codes"]["4"] == "invalid_data_fail_fast"
-    assert entry["airflow"]["alerting"]["slack"] == "#fi-etl-alerts"
-
-    k8s = entry["kubernetes"]
-    assert k8s["image"] == "acr.firm.internal/pricing-etl:abc123"
-    assert k8s["interval_arg"] == "--interval"
-    assert k8s["sources"] == ["source"]
-    assert k8s["destinations"] == ["warehouse"]
-    assert k8s["required_env_vars"] == ["ETL_ENVIRONMENT", "ETL_ENVIRONMENTS", "ETL_SNAPSHOT_ROOT"]
-    # Unused oracle secrets are NOT pulled into this job's Kustomize secret list
-    assert k8s["required_secrets"] == ["SLACK_WEBHOOK_URL", "SOURCE_DB_CONNECTION_STRING", "WAREHOUSE_READ_CONNECTION_STRING", "WAREHOUSE_WRITE_CONNECTION_STRING"]
+    assert "airflow" not in entry
+    assert entry["consumes"] == []
+    assert entry["produces"] == [
+        {"name": "warehouse_daily_positions", "uri": "fi://table/warehouse/daily_positions"},
+        {"name": "warehouse_account_activity", "uri": "fi://table/warehouse/account_activity"},
+    ]
+    assert entry["schedule"] == "0 6 * * 1-5"
+    assert entry["retry_safe"] is True
+    assert entry["compute_profile"] == "small"
+    assert entry["image"] == "acr.firm.internal/pricing-etl:abc123"
+    assert entry["args"][0] == "run"
+    assert entry["partitioning"] == "daily"
+    assert entry["date_arg"] == "--as-of"
+    assert entry["sources"] == ["source"]
+    assert entry["destinations"] == ["warehouse"]
+    assert entry["required_env_vars"] == ["ETL_ENVIRONMENT", "ETL_ENVIRONMENTS", "ETL_SNAPSHOT_ROOT"]
+    # Unused oracle secrets are NOT pulled into this job's secret list
+    assert entry["required_secrets"] == ["SLACK_WEBHOOK_URL", "SOURCE_DB_CONNECTION_STRING", "WAREHOUSE_READ_CONNECTION_STRING", "WAREHOUSE_WRITE_CONNECTION_STRING"]
+    assert entry["meta"]["owner"]["slack"] == "#fi-etl-alerts"
 
 
 def test_python_api_manifest_works_with_non_sql_sinks_and_non_retry_safe_override(tmp_path: Path) -> None:
@@ -99,7 +102,7 @@ def test_python_api_manifest_works_with_non_sql_sinks_and_non_retry_safe_overrid
         webhook = etl.HttpSink(Price, destination="downstream", path="/ingest", idempotent=False)
 
     meta = etl.Meta(
-        owner=etl.Owner(team="CSC", primary="richard", slack="#csc-ops"),
+        owner=etl.Owner(team="CSC", primary="csc-oncall", slack="#csc-ops"),
         tier="critical",
         sla=etl.Sla(deadline=time(8, 0), timezone="America/New_York"),
         runbook=etl.Runbook(impact="Client statements delayed.", steps=("Check API",)),
@@ -107,11 +110,9 @@ def test_python_api_manifest_works_with_non_sql_sinks_and_non_retry_safe_overrid
     job = Job("csc_prices", "tests.csc_prices", etl.Params, Inputs, Outputs, lambda i, _p: Outputs(export=i.feed, webhook=i.feed), None, tmp_path, meta=meta)
     built = manifest.build_manifest([job])
     jobs_list = cast("list[dict[str, object]]", built["jobs"])
-    airflow = cast("dict[str, object]", jobs_list[0]["airflow"])
-    assert airflow["retry_safe"] is False
-    retry_policy = cast("dict[str, object]", airflow["retry_policy"])
-    assert retry_policy["retries"] == 0
-    assert airflow["produces"] == ["file://lake/daily/prices_{start:%Y-%m-%d}.parquet", "http://downstream/ingest"]
+    entry = jobs_list[0]
+    assert entry["retry_safe"] is False
+    assert entry["produces"] == [{"name": "export", "uri": "fi://file/lake/export"}, {"name": "webhook", "uri": "fi://http/downstream/webhook"}]
 
 
 def test_conformance_idempotency_checks_file_and_http_sinks_and_catches_nondeterminism(tmp_path: Path) -> None:

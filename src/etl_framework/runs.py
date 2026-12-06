@@ -11,7 +11,8 @@
 6. Publish, if asked and nothing gave a reason not to: each database in one transaction, with its ledger rows.
 
 A run that fails at any step records why in its `run.json`, and a run that loaded its inputs keeps them in its
-snapshot, so it can be replayed on a laptop with the code of the day."""
+snapshot, so it can be replayed on a laptop with the code of the day: unless it was not ready, or its snapshot mode
+keeps frames only on failure or never (`Meta.snapshot_mode`)."""
 
 import logging
 import time
@@ -24,6 +25,8 @@ from functools import cache
 from pathlib import Path
 
 import pandas as pd
+from fi_job_contract.exit_codes import EXIT_CODE_TO_OUTCOME, Outcome, Phase, SideEffects
+from fi_job_contract.status import TerminationStatus, write_status
 from pydantic import ValidationError
 
 from etl_framework import alerts, environments, logs, publish, sinks, snapshots
@@ -32,7 +35,7 @@ from etl_framework.changes import Planned, plan
 from etl_framework.databases import Database, open_database
 from etl_framework.destination import TableSpec, check_table, check_values
 from etl_framework.diff import OperationDiff, diff
-from etl_framework.errors import EXIT_ERROR, EXIT_INVALID_DATA, EXIT_NOT_READY, EXIT_OK, EXIT_UNAVAILABLE, EtlError, InvalidData, NotReady, Unavailable
+from etl_framework.errors import EXIT_ERROR, EXIT_INVALID_DATA, EXIT_NOT_READY, EXIT_OK, EXIT_PARTIAL_PUBLISH, EXIT_UNAVAILABLE, EtlError, InvalidData, NotReady, Unavailable
 from etl_framework.interval import Interval
 from etl_framework.job import Job, repo_root
 from etl_framework.loader import load
@@ -65,6 +68,10 @@ class Request:
     """Total scheduler attempts before failing permanently."""
     sla_risk: bool = False
     """True when the scheduler indicates this run is at risk of missing its SLA."""
+    status_path: Path | None = None
+    """Optional override for the phase-written termination status file (defaults to JOB_STATUS_PATH / /dev/termination-log)."""
+    snapshot_mode: meta_mod.SnapshotMode | None = None
+    """What the snapshot keeps, instead of the job's `Meta.snapshot_mode`."""
 
 
 @dataclass(frozen=True)
@@ -138,7 +145,7 @@ def _open_runtime_env(settings: Settings, job: Job) -> environments.RuntimeEnvir
     return environments.RuntimeEnvironment(env)
 
 
-def _run_core(  # noqa: PLR0913 -- orchestrates the six-step run loop cleanly
+def _run_core(  # noqa: PLR0913, PLR0915 -- orchestrates the six-step run loop cleanly
     job: Job,
     settings: Settings,
     request: Request,
@@ -150,9 +157,12 @@ def _run_core(  # noqa: PLR0913 -- orchestrates the six-step run loop cleanly
     http_sources: Mapping[str, HttpSourceProtocol] | None = None,
 ) -> Result:
     params, params_text = read_params(job, request.params)
+    mode = snapshot_mode_of(job, request)
     run_id = snapshots.new_run_id()
     logs.bind(run_id=run_id, job=job.name)
     started = clock()
+    partition = _partition_of(request.interval)
+    _emit_phase(job.name, run_id=run_id, partition=partition, phase="started", side_effects="none", path=request.status_path)
     log.info("started", extra={"interval": str(request.interval) if request.interval else None, "params": str(request.params), "labels": request.labels, "version": VERSION})
     databases = _databases(settings, runtime_env)
     open_http = _http_opener(runtime_env, http_sources)
@@ -175,19 +185,32 @@ def _run_core(  # noqa: PLR0913 -- orchestrates the six-step run loop cleanly
             config_error = True
     except EtlError as error:
         log.exception("could not check the destinations")
-        return _summarized(_finish(record.done("failed", error=_headline(error), finished_at=clock(), exit_code=error.exit_code, failure_kind=error.failure_kind), snapshot_root, params_text, {}, {}))
+        done = _summarized(
+            _finish(record.done("failed", error=_headline(error), finished_at=clock(), exit_code=error.exit_code, failure_kind=error.failure_kind), snapshot_root, params_text, {}, {}, mode=mode)
+        )
+        _emit_done(done.record, partition=partition, path=request.status_path)
+        return done
     if reasons:
         code = EXIT_ERROR if config_error else EXIT_INVALID_DATA
         kind = "error" if config_error else "check_failed"
-        return _summarized(_finish(record.done("failed", reasons=reasons, finished_at=clock(), exit_code=code, failure_kind=kind), snapshot_root, params_text, {}, {}))
+        done = _summarized(_finish(record.done("failed", reasons=reasons, finished_at=clock(), exit_code=code, failure_kind=kind), snapshot_root, params_text, {}, {}, mode=mode))
+        _emit_done(done.record, partition=partition, path=request.status_path)
+        return done
     try:
         frames, inputs = load(job.inputs.declared(), request.interval, open_database=databases, data=request.data, open_http=open_http, file_root=file_root)
     except EtlError as error:
         log.exception("could not load the inputs")
-        return _summarized(_finish(record.done("failed", error=_headline(error), finished_at=clock(), exit_code=error.exit_code, failure_kind=error.failure_kind), snapshot_root, params_text, {}, {}))
+        done = _summarized(
+            _finish(record.done("failed", error=_headline(error), finished_at=clock(), exit_code=error.exit_code, failure_kind=error.failure_kind), snapshot_root, params_text, {}, {}, mode=mode)
+        )
+        _emit_done(done.record, partition=partition, path=request.status_path)
+        return done
     except Exception as error:
         log.exception("could not load the inputs")
-        return _summarized(_finish(record.done("failed", error=_headline(error), finished_at=clock(), exit_code=EXIT_ERROR, failure_kind="error"), snapshot_root, params_text, {}, {}))
+        done = _summarized(_finish(record.done("failed", error=_headline(error), finished_at=clock(), exit_code=EXIT_ERROR, failure_kind="error"), snapshot_root, params_text, {}, {}, mode=mode))
+        _emit_done(done.record, partition=partition, path=request.status_path)
+        return done
+    _emit_phase(job.name, run_id=run_id, partition=partition, phase="loaded", side_effects="none", path=request.status_path)
     planned, reasons, transform_exit, transform_kind = _transform(job, params, frames, request.interval)
     for name, entry in planned.items():
         if isinstance(entry.target, Target) and (spec := specs.get(name)) is not None and entry.changes is not None:
@@ -196,19 +219,30 @@ def _run_core(  # noqa: PLR0913 -- orchestrates the six-step run loop cleanly
     exit_code = EXIT_OK if not reasons else (transform_exit if transform_exit is not None else EXIT_INVALID_DATA)
     failure_kind = None if not reasons else (transform_kind if transform_kind is not None else "check_failed")
     record = record.with_outputs(planned, inputs)
-    result = _finish(record.done(status, reasons=reasons, finished_at=clock(), exit_code=exit_code, failure_kind=failure_kind), snapshot_root, params_text, frames, planned)
+    result = _finish(record.done(status, reasons=reasons, finished_at=clock(), exit_code=exit_code, failure_kind=failure_kind), snapshot_root, params_text, frames, planned, mode=mode)
     if reasons or not request.publish or result.snapshot is None:
         _summary(result.record)
+        _emit_done(result.record, partition=partition, path=request.status_path)
         return result
+    snapshot = result.snapshot
+    saved = result.record.frames_saved
+    publishing_record = record.done("publishing", reasons=[], finished_at=clock(), exit_code=EXIT_PARTIAL_PUBLISH, failure_kind="publishing").model_copy(update={"frames_saved": saved})
+    snapshot.save_record(publishing_record)
+    _emit_phase(job.name, run_id=run_id, partition=partition, phase="publishing", side_effects="unknown", path=request.status_path)
     changes = {name: entry.changes for name, entry in planned.items() if entry.changes is not None}
     publication = publish.Publication(run_id, job.name, request.interval, VERSION, request.again, clock)
-    publishes = _publish_all(publication, all_targets, changes, databases, runtime_env=runtime_env, http_destinations=http_destinations)
-    expected_targets = len({target.database for target in sql_targets.values()}) + sum(1 for target in all_targets.values() if isinstance(target, (FileTarget, HttpTarget)))
+    try:
+        publishes = _publish_all(publication, all_targets, changes, databases, runtime_env=runtime_env, http_destinations=http_destinations)
+    except Exception:
+        _save_frames_late(snapshot, publishing_record, mode, frames, changes)
+        raise
+    expected_targets = _expected_publish_count(all_targets)
     pub_status = _published(publishes, expected_targets)
     pub_exit, pub_kind = _publish_outcome(pub_status, publishes)
-    final = record.done(pub_status, reasons=[], finished_at=clock(), publishes=publishes, exit_code=pub_exit, failure_kind=pub_kind)
-    result.snapshot.save_record(final)
+    final = record.done(pub_status, reasons=[], finished_at=clock(), publishes=publishes, exit_code=pub_exit, failure_kind=pub_kind).model_copy(update={"frames_saved": saved})
+    final = _save_frames_late(snapshot, final, mode, frames, changes)
     _summary(final)
+    _emit_done(final, partition=partition, path=request.status_path)
     return Result(final, result.snapshot, frames, planned)
 
 
@@ -299,21 +333,31 @@ def _publish_all(  # noqa: PLR0913 -- coordinates SQL, file, and HTTP sink publi
     *,
     runtime_env: environments.RuntimeEnvironment | None,
     http_destinations: Mapping[str, sinks.HttpDestination] | None,
+    existing: Mapping[str, PublishRecord] = {},
 ) -> dict[str, PublishRecord]:
-    sql_targets = {name: target for name, target in targets.items() if isinstance(target, Target)}
-    records = publish.publish(publication, sql_targets, changes, databases) if sql_targets else {}
-    if any(rec.status == "failed" for rec in records.values()):
+    committed_keys = {key for key, rec in existing.items() if rec.status == "committed"}
+    sql_targets = {name: target for name, target in targets.items() if isinstance(target, Target) and target.database not in committed_keys}
+    records: dict[str, PublishRecord] = dict(existing)
+    if sql_targets:
+        records.update(publish.publish(publication, sql_targets, changes, databases))
+    if any(rec.status != "committed" for rec in records.values() if rec.status in {"failed", "partial"} and rec not in existing.values()):
         return records
     for name, target in sorted(targets.items()):
         if name not in changes or isinstance(target, Target):
             continue
         if isinstance(target, FileTarget):
+            sink_key = f"file:{name}"
+            if sink_key in committed_keys:
+                continue
             root_for = lambda dest: runtime_env.file_root(dest, for_destination=True) if dest is not None and runtime_env is not None else None  # noqa: E731
-            records[f"file:{name}"] = sinks.publish_file(publication, name, target, changes[name], root_for=root_for)
+            records[sink_key] = sinks.publish_file(publication, name, target, changes[name], root_for=root_for)
         else:
+            sink_key = f"http:{name}"
+            if sink_key in committed_keys:
+                continue
             dest = _resolve_http_destination(target.destination, runtime_env=runtime_env, override=http_destinations)
-            records[f"http:{name}"] = sinks.publish_http(publication, name, target, changes[name], destination=dest)
-        if any(rec.status == "failed" for rec in records.values()):
+            records[sink_key] = sinks.publish_http(publication, name, target, changes[name], destination=dest)
+        if records[sink_key].status != "committed":
             break
     return records
 
@@ -375,10 +419,64 @@ def _transform(job: Job, params: Params, frames: Mapping[str, pd.DataFrame], int
 def _publish_outcome(status: Status, publishes: Mapping[str, PublishRecord]) -> tuple[int, str | None]:
     if status == "published":
         return EXIT_OK, None
+    if status == "partial":
+        return EXIT_PARTIAL_PUBLISH, "partial_publish"
     failed = [rec for rec in publishes.values() if rec.status == "failed"]
-    if any(rec.error is not None and rec.error.startswith(f"{Unavailable.__name__}:") for rec in failed):
+    if failed and all(rec.error is not None and rec.error.startswith(f"{Unavailable.__name__}:") for rec in failed):
         return EXIT_UNAVAILABLE, "unavailable"
-    return EXIT_ERROR, "partial" if status == "partial" else "error"
+    return EXIT_ERROR, "error"
+
+
+def _expected_publish_count(all_targets: Mapping[str, SinkTarget]) -> int:
+    sql_dbs = {target.database for target in all_targets.values() if isinstance(target, Target)}
+    non_sql = sum(1 for target in all_targets.values() if isinstance(target, (FileTarget, HttpTarget)))
+    return len(sql_dbs) + non_sql
+
+
+def _partition_of(interval: Interval | None) -> str | None:
+    if interval is None:
+        return None
+    day = interval.as_of_date
+    return day.isoformat() if day is not None else str(interval)
+
+
+def _emit_phase(job: str, *, run_id: str, partition: str | None, phase: Phase, side_effects: SideEffects, path: Path | None) -> None:  # noqa: PLR0913 -- explicit phase fields
+    write_status(TerminationStatus(framework="etl-framework", job=job, run_id=run_id, partition=partition, phase=phase, side_effects=side_effects), path=path)
+
+
+def _emit_done(record: RunRecord, *, partition: str | None, path: Path | None) -> None:
+    code = record.exit_code if record.exit_code is not None else (EXIT_OK if record.status in {"checked", "published"} else EXIT_ERROR)
+    outcome: Outcome = EXIT_CODE_TO_OUTCOME.get(code, "error")
+    side_effects: SideEffects
+    if record.status == "published":
+        side_effects = "committed"
+    elif record.status == "partial":
+        side_effects = "partial"
+    elif record.status == "publishing":
+        side_effects = "unknown"
+    else:
+        side_effects = "none"
+    recover_cmd: str | None = None
+    if record.status == "partial":
+        recover_cmd = f"etl resume {record.job} {record.run_id}"
+    elif code in {EXIT_INVALID_DATA, EXIT_ERROR}:
+        recover_cmd = f"etl replay {record.job} {record.run_id}"
+    summary = record.error or ("; ".join(record.reasons[:3]) if record.reasons else f"{record.job} {record.status}")
+    write_status(
+        TerminationStatus(
+            framework="etl-framework",
+            job=record.job,
+            run_id=record.run_id,
+            partition=partition,
+            phase="done",
+            outcome=outcome,
+            exit_code=code,
+            side_effects=side_effects,
+            summary=summary,
+            recover_cmd=recover_cmd,
+        ),
+        path=path,
+    )
 
 
 def _headline(error: BaseException) -> str:
@@ -448,19 +546,55 @@ class _Record:
         )  # fmt: skip
 
 
-def _published(publishes: Mapping[str, PublishRecord], databases: int) -> Status:
+def _published(publishes: Mapping[str, PublishRecord], expected: int) -> Status:
     committed = sum(record.status == "committed" for record in publishes.values())
-    if committed == databases:
+    if committed == expected:
         return "published"
-    return "partial" if committed else "failed"
+    if committed > 0 or any(record.status == "partial" for record in publishes.values()):
+        return "partial"
+    return "failed"
 
 
-def _finish(record: RunRecord, root: Root | None, params_text: str, frames: Mapping[str, pd.DataFrame], planned: Mapping[str, Planned]) -> Result:
+def snapshot_mode_of(job: Job, request: Request) -> meta_mod.SnapshotMode:
+    """The request's snapshot mode, else the job's `Meta.snapshot_mode`, else `full`."""
+    if request.snapshot_mode is not None:
+        return request.snapshot_mode
+    return job.meta.snapshot_mode if job.meta is not None else "full"
+
+
+def keeps_frames(mode: meta_mod.SnapshotMode, record: RunRecord) -> bool:
+    """Whether a run's snapshot keeps its Parquet frames: never for a run not ready, which a scheduler polls, and
+    otherwise as its mode says, `on_failure` keeping them for any run that has not succeeded."""
+    if record.exit_code == EXIT_NOT_READY:
+        return False
+    match mode:
+        case "full":
+            return True
+        case "on_failure":
+            return record.status not in {"checked", "published"}
+        case "metadata_only":
+            return False
+
+
+def _finish(record: RunRecord, root: Root | None, params_text: str, frames: Mapping[str, pd.DataFrame], planned: Mapping[str, Planned], *, mode: meta_mod.SnapshotMode) -> Result:  # noqa: PLR0913 -- the record, where it goes, and what it keeps
     changes = {name: entry.changes for name, entry in planned.items() if entry.changes is not None}
-    snapshot = snapshots.write(root, record, params_text, dict(frames), changes) if root is not None else None
+    keep = keeps_frames(mode, record)
+    record = record.model_copy(update={"frames_saved": keep})
+    snapshot = snapshots.write(root, record, params_text, frames if keep else {}, changes if keep else {}) if root is not None else None
     if snapshot is not None:
-        log.info("saved the snapshot", extra={"snapshot": snapshot.root.location})
+        log.info("saved the snapshot", extra={"snapshot": snapshot.root.location, "frames_saved": keep})
     return Result(record, snapshot, dict(frames), dict(planned))
+
+
+def _save_frames_late(snapshot: Snapshot, record: RunRecord, mode: meta_mod.SnapshotMode, frames: Mapping[str, pd.DataFrame], changes: Mapping[str, Changes]) -> RunRecord:
+    """Save `record`, first adding the frames a snapshot left out when the publish's outcome makes its mode keep them,
+    so `etl resume` can finish an `on_failure` run. The frames are written before the record that says they are."""
+    if not record.frames_saved and keeps_frames(mode, record):
+        snapshot.save_frames(frames, changes)
+        record = record.model_copy(update={"frames_saved": True})
+        log.info("saved the frames of a failed publish", extra={"snapshot": snapshot.root.location})
+    snapshot.save_record(record)
+    return record
 
 
 def _summarized(result: Result) -> Result:
@@ -498,6 +632,9 @@ def replay(job: Job, source: Snapshot, *, params: Path | None = None, snapshot_r
     if original.job not in {job.name, job.module}:
         msg = f"run {original.run_id} is a run of {original.job}, not {job.name}"
         raise ValueError(msg)
+    if not original.frames_saved:
+        msg = f"run {original.run_id} saved no Parquet frames, being not ready or kept light by its snapshot mode: a replay needs them; run it again instead"
+        raise ValueError(msg)
     params_text = params.read_text(encoding="utf-8") if params is not None else source.params_json()
     parsed = job.params.model_validate_json(params_text)
     run_id = snapshots.new_run_id()
@@ -525,6 +662,7 @@ def replay(job: Job, source: Snapshot, *, params: Path | None = None, snapshot_r
         params_text,
         frames,
         planned,
+        mode="full",
     )
     before = source.changes()
     targets = all_targets_of(job)
@@ -532,28 +670,58 @@ def replay(job: Job, source: Snapshot, *, params: Path | None = None, snapshot_r
     return result, diffs
 
 
-def resume(job: Job, source: Snapshot, settings: Settings, *, clock: Callable[[], datetime] = utc_now) -> RunRecord:
-    """Finish publishing a run that committed to some of its databases and failed on another, from its snapshot."""
+def resume(  # noqa: PLR0913 -- optional runtime collaborators are keyword-only
+    job: Job,
+    source: Snapshot,
+    settings: Settings,
+    *,
+    clock: Callable[[], datetime] = utc_now,
+    runtime_env: environments.RuntimeEnvironment | None = None,
+    http_destinations: Mapping[str, sinks.HttpDestination] | None = None,
+    status_path: Path | None = None,
+) -> RunRecord:
+    """Finish publishing a run that failed partway across SQL, FileSink, or HttpSink outputs, from its snapshot."""
     record = source.record()
     logs.bind(run_id=record.run_id, job=job.name)
+    partition = _partition_of(record.parsed_interval())
     if record.status == "published":
         log.info("already published")
+        _emit_done(record, partition=partition, path=status_path)
         return record
-    if record.reasons or not record.publishes:
+    if record.reasons or (not record.publishes and record.status != "publishing"):
         msg = f"run {record.run_id} is {record.status} and never published: only a run that failed while publishing resumes; run it again instead"
         raise ValueError(msg)
-    targets = targets_of(job)
+    if not record.frames_saved:
+        msg = f"run {record.run_id} saved no Parquet frames, as its snapshot mode keeps none: a resume needs its changes; run it again instead"
+        raise ValueError(msg)
+    all_targets = all_targets_of(job)
     for name, output in record.outputs.items():
-        now = (targets[name].database, targets[name].table) if name in targets else None
-        if now != (output.database, output.table):
-            msg = f"{name} is written to {now} now, and the run wrote ({output.database}, {output.table}): resume with the code the run ran"
+        now = _output_identity(all_targets.get(name))
+        if now != (output.sink_kind, output.database, output.table):
+            msg = f"{name} is written to {now} now, and the run wrote {(output.sink_kind, output.database, output.table)}: resume with the code the run ran"
             raise ValueError(msg)
-    publication = publish.Publication(record.run_id, job.name, record.parsed_interval(), VERSION, False, clock)  # noqa: FBT003 -- a dataclass field, by position
-    publishes = record.publishes | publish.publish(publication, targets, source.changes(), _databases(settings))
-    final = RunRecord.model_validate(record.model_dump() | {"publishes": publishes, "status": _published(publishes, len({output.database for output in record.outputs.values()}))})
-    source.save_record(final)
-    _summary(final)
-    return final
+    cm = _open_runtime_env(settings, job) if runtime_env is None else nullcontext(runtime_env)
+    with cm as active_env:
+        _emit_phase(job.name, run_id=record.run_id, partition=partition, phase="publishing", side_effects="unknown", path=status_path)
+        publication = publish.Publication(record.run_id, job.name, record.parsed_interval(), VERSION, False, clock)  # noqa: FBT003 -- a dataclass field, by position
+        publishes = _publish_all(publication, all_targets, source.changes(), _databases(settings, active_env), runtime_env=active_env, http_destinations=http_destinations, existing=record.publishes)
+        pub_status = _published(publishes, _expected_publish_count(all_targets))
+        pub_exit, pub_kind = _publish_outcome(pub_status, publishes)
+        final = RunRecord.model_validate(record.model_dump() | {"publishes": publishes, "status": pub_status, "exit_code": pub_exit, "failure_kind": pub_kind, "finished_at": clock()})
+        source.save_record(final)
+        _summary(final)
+        _emit_done(final, partition=partition, path=status_path)
+        return final
+
+
+def _output_identity(target: SinkTarget | None) -> tuple[str, str, str] | None:
+    if isinstance(target, Target):
+        return ("table", target.database, target.table)
+    if isinstance(target, FileTarget):
+        return ("file", target.destination or "file", target.path)
+    if isinstance(target, HttpTarget):
+        return ("http", target.destination, target.path)
+    return None
 
 
 @dataclass(frozen=True)

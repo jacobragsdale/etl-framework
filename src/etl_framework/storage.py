@@ -15,6 +15,10 @@ import pyarrow.parquet as pq
 
 from etl_framework.rows import from_arrow_table, to_arrow_table
 
+PARQUET_COMPRESSION = "zstd"
+PARQUET_COMPRESSION_LEVEL = 3
+"""Zstandard at level 3: smaller files than Snappy, pyarrow's default, for about the same write time."""
+
 
 @dataclass(frozen=True)
 class Root:
@@ -70,7 +74,7 @@ class Root:
 
     def write_frame(self, frame: pd.DataFrame) -> None:
         with _replacing(self) as temporary:
-            pq.write_table(to_arrow_table(frame), temporary.path, filesystem=self.fs)
+            pq.write_table(to_arrow_table(frame), temporary.path, filesystem=self.fs, compression=PARQUET_COMPRESSION, compression_level=PARQUET_COMPRESSION_LEVEL)
 
     def make_dir(self) -> None:
         self.fs.create_dir(self.path, recursive=True)

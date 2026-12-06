@@ -8,7 +8,7 @@ declarations, imports nothing that reads or writes."""
 
 from typing import TYPE_CHECKING
 
-from etl_framework.errors import CheckFailed, InvalidData, NotReady, Unavailable
+from etl_framework.errors import CheckFailed, InvalidData, NotReady, PartialPublishError, Unavailable
 from etl_framework.inputs import File, Http, Inputs, Query
 from etl_framework.interval import Interval
 from etl_framework.meta import JobMeta, Meta, Owner, Runbook, Sla, Tier
@@ -42,6 +42,7 @@ __all__ = [
     "Outputs",
     "Owner",
     "Params",
+    "PartialPublishError",
     "Precision",
     "Query",
     "Range",

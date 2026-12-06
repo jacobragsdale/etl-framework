@@ -7,7 +7,7 @@ read-only credentials runs a job, and writes nothing. A job's `main.py` names th
 from pathlib import Path
 from typing import Annotated, Literal, override
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from etl_framework.params import Model
@@ -80,13 +80,15 @@ class Settings(BaseSettings):
         revalidate_instances="always",
         allow_inf_nan=False,
         hide_input_in_errors=True,  # an error would otherwise print every secret beside the field it is missing
+        populate_by_name=True,  # `Settings(environments=...)` as well as the variables the aliases name
     )
 
-    environments: str | None = None
+    environments: str | None = Field(default=None, validation_alias=AliasChoices("FI_ENVIRONMENTS", "ETL_ENVIRONMENTS"))
     """Optional `environments.toml` file (path or `package:file.toml`, aligned with `trellis`) defining named sources,
-    destinations and alerting routes with lazy `${VAR}` substitution."""
-    environment: str | None = None
-    """Section of `environments.toml` to use, such as `dev`, `qa` or `prod`."""
+    destinations and alerting routes with lazy `${VAR}` substitution. `FI_ENVIRONMENTS`, the platform's ConfigMap
+    override, wins over `ETL_ENVIRONMENTS`."""
+    environment: str | None = Field(default=None, validation_alias=AliasChoices("ETL_ENVIRONMENT", "FI_ENVIRONMENT"))
+    """Section of `environments.toml` to use, such as `dev`, `qa` or `prod`: `ETL_ENVIRONMENT`, else `FI_ENVIRONMENT`."""
     snapshot_root: str | None = None
     """Where `etl run` saves its snapshots, and where a replay finds a run by its id: a path, or a URL such as
     `abfs://runs@account.dfs.core.windows.net/etl`. A run from Python saves in its repo's `snapshots/` instead."""

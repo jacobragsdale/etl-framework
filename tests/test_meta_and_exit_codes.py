@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 import etl_framework as etl
 from etl_framework import cli, meta, runs, snapshots
-from etl_framework.errors import EXIT_ERROR, EXIT_INVALID_DATA, EXIT_NOT_READY, EXIT_OK, EXIT_UNAVAILABLE, NotReady, Unavailable
+from etl_framework.errors import EXIT_ERROR, EXIT_INVALID_DATA, EXIT_NOT_READY, EXIT_OK, EXIT_PARTIAL_PUBLISH, EXIT_UNAVAILABLE, EXIT_USAGE, NotReady, Unavailable
 from etl_framework.job import Job
 from etl_framework.settings import GivenSettings
 from etl_framework.storage import Root
@@ -16,7 +16,7 @@ from etl_framework.testing import ContractError, check_meta
 
 
 def _owner() -> etl.Owner:
-    return etl.Owner(team="Fixed Income Quant", primary="jacob", backup="zach", slack="#fi-etl", email=("fi@example.com",))
+    return etl.Owner(team="Fixed Income Quant", primary="fi-oncall", backup="fi-backup", slack="#fi-etl", email=("fi@example.com",))
 
 
 def _runbook(*, steps: tuple[str, ...] = ("Check run.json",)) -> etl.Runbook:
@@ -24,14 +24,14 @@ def _runbook(*, steps: tuple[str, ...] = ("Check run.json",)) -> etl.Runbook:
 
 
 def test_owner_requires_team_primary_and_contact_channel() -> None:
-    with pytest.raises(ValidationError, match="slack, email, or both"):
-        etl.Owner(team="Quant", primary="jacob")
+    with pytest.raises(ValidationError, match="at least one alert target"):
+        etl.Owner(team="Quant", primary="fi-oncall")
     with pytest.raises(ValidationError, match="team must not be empty"):
-        etl.Owner(team="  ", primary="jacob", slack="#alerts")
+        etl.Owner(team="  ", primary="fi-oncall", slack="#alerts")
 
 
 def test_sla_rejects_unknown_timezone() -> None:
-    with pytest.raises(ValidationError, match="not an IANA time zone"):
+    with pytest.raises(ValidationError, match="IANA time zone"):
         etl.Sla(deadline=time(7, 30), timezone="Mars/Olympus")
 
 
@@ -39,8 +39,8 @@ def test_derived_produces_combines_outputs_and_explicit_assets() -> None:
     class Outputs(etl.Outputs):
         prices = etl.Table(Price, database="warehouse", table="daily_prices", write=etl.ReplaceWhere(interval="day"))
 
-    job_meta = etl.Meta(owner=_owner(), tier="standard", runbook=_runbook(), produces=("etl://custom/signal", "etl://warehouse/daily_prices"))
-    assert meta.derived_produces(Outputs, job_meta) == ("etl://warehouse/daily_prices", "etl://custom/signal")
+    job_meta = etl.Meta(owner=_owner(), tier="standard", runbook=_runbook(), produces=("fi://custom/signal", "warehouse_daily_prices"))
+    assert meta.derived_produces(Outputs, job_meta) == ("fi://table/warehouse/daily_prices", "fi://custom/signal")
 
 
 @pytest.mark.parametrize(
@@ -110,6 +110,7 @@ def test_older_run_record_without_meta_or_exit_code_still_loads() -> None:
     assert record.tier is None
     assert record.meta is None
     assert record.exit_code is None
+    assert record.frames_saved is True
     assert record.failure_kind is None
 
 
@@ -158,18 +159,19 @@ def test_structured_exit_codes_for_not_ready_unavailable_invalid_data_and_error(
     with_meta = Job(base.name, base.module, base.params, base.inputs, base.outputs, base.transform, base.check, base.directory, meta=etl.Meta(owner=_owner(), tier="standard", runbook=_runbook()))
     ok = runs.run(with_meta, GivenSettings(), runs.Request(params, DAY, folder), snapshot_root=root)
     assert ok.exit_code == EXIT_OK
-    assert ok.record.owner == "Fixed Income Quant (jacob)"
+    assert ok.record.owner == "Fixed Income Quant (fi-oncall)"
     assert ok.record.tier == "standard"
     assert ok.record.meta is not None
 
 
 def test_cli_exits_with_structured_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ETL_SNAPSHOT_ROOT", str(tmp_path / "snapshots"))
-    # CLI usage error exits 1 (not 2, which is reserved for NotReady)
+    # CLI usage error exits 2 (standard POSIX/argparse; NotReady is 3)
     with pytest.raises(SystemExit) as exited:
         cli.main(["run"])
-    assert exited.value.code == EXIT_ERROR
+    assert exited.value.code == EXIT_USAGE
 
-    # Unavailable error maps cleanly to exit code 3
-    assert Unavailable.exit_code == EXIT_UNAVAILABLE
-    assert NotReady.exit_code == EXIT_NOT_READY
+    assert NotReady.exit_code == EXIT_NOT_READY == 3
+    assert Unavailable.exit_code == EXIT_UNAVAILABLE == 4
+    assert EXIT_INVALID_DATA == 5
+    assert EXIT_PARTIAL_PUBLISH == 6

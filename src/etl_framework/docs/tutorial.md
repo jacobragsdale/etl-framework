@@ -142,7 +142,7 @@ exit code of `4` (`CheckFailed` — fail fast, do not retry):
 
 ```text
 {"time":"...","level":"warning","logger":"etl_framework.runs","message":"not writing: check: trades have sides other than BUY and SELL: ['BYU']","run_id":"...","job":"prices"}
-{"time":"...","level":"info","logger":"etl_framework.runs","message":"run summary","run_id":"...","job":"prices","status":"failed","interval":"2026-11-05..2026-11-06","labels":{},"inputs":{"trades":5,"accounts":3},"outputs":{"positions":{"insert":3},"activity":{"upsert":2}},"reasons":1,"error":null,"exit_code":4,"failure_kind":"check_failed","owner":"Fixed Income Quant (jacob)","tier":"standard","publishes":{},"run_ms":...}
+{"time":"...","level":"info","logger":"etl_framework.runs","message":"run summary","run_id":"...","job":"prices","status":"failed","interval":"2026-11-05..2026-11-06","labels":{},"inputs":{"trades":5,"accounts":3},"outputs":{"positions":{"insert":3},"activity":{"upsert":2}},"reasons":1,"error":null,"exit_code":4,"failure_kind":"check_failed","owner":"Fixed Income Quant (fi-oncall)","tier":"standard","publishes":{},"run_ms":...}
 4
 ```
 
