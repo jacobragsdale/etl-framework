@@ -12,12 +12,15 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn, override
 
-from etl_framework import ddl, docs, logs, new, runs, snapshots, sync
+from etl_framework import ddl, docs, environments, logs, manifest, new, runs, snapshots, sync
 from etl_framework import job as jobs
+from etl_framework import meta as meta_mod
 from etl_framework.destination import Dialect
+from etl_framework.errors import EXIT_ERROR, EXIT_OK, EtlError
 from etl_framework.interval import Interval
+from etl_framework.outputs import FileSink, OutputSink, Table
 from etl_framework.rows import Column
 from etl_framework.settings import Settings
 from etl_framework.version import VERSION
@@ -84,6 +87,15 @@ class DocsArgs:
     page: str | None
 
 
+@dataclass(frozen=True)
+class ManifestArgs:
+    jobs: tuple[str, ...]
+    environments: str | None
+    environment: str | None
+    image: str | None
+    output: Path | None
+
+
 def _labels(values: Sequence[str]) -> dict[str, str]:
     labels: dict[str, str] = {}
     for value in values:
@@ -95,8 +107,17 @@ def _labels(values: Sequence[str]) -> dict[str, str]:
     return labels
 
 
+class _Parser(argparse.ArgumentParser):
+    """Exit with 1 on CLI usage errors instead of argparse's default 2, which is reserved for `NotReady`."""
+
+    @override
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_ERROR, f"{self.prog}: error: {message}\n")
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="etl", description="Run, replay and publish ETL jobs.")
+    parser = _Parser(prog="etl", description="Run, replay and publish ETL jobs.")
     parser.add_argument("--version", action="version", version=f"etl-framework {VERSION}")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -146,6 +167,13 @@ def _parser() -> argparse.ArgumentParser:
 
     read = commands.add_parser("docs", help="list the docs, or print one")
     read.add_argument("page", nargs="?")
+
+    export = commands.add_parser("manifest", help="emit deterministic jobs-manifest.json for Airflow 3 and Kustomize")
+    export.add_argument("jobs", nargs="*", help="jobs to include (entry point names or module paths); omit for all listed jobs")
+    export.add_argument("--environments", help="environments.toml path or package:file.toml for static ${VAR} extraction")
+    export.add_argument("--environment", help="environment section in environments.toml, such as prod")
+    export.add_argument("--image", help="container image tag to record in the kubernetes section")
+    export.add_argument("--output", type=Path, help="write jobs-manifest.json atomically to this path instead of stdout")
     return parser
 
 
@@ -164,21 +192,50 @@ def main(argv: Sequence[str] | None = None) -> int:
         "new": lambda n: _new(NewArgs(n.what, n.name, n.job, n.dir, n.index, n.framework_path)),
         "sync": lambda _: _sync(),
         "docs": lambda n: _docs(DocsArgs(n.page)),
+        "manifest": lambda n: _manifest(ManifestArgs(tuple(n.jobs), n.environments, n.environment, n.image, n.output)),
     }
     try:
         return handlers[command](namespace)
+    except EtlError as error:
+        log.exception("etl %s failed", command, extra={"exit_code": error.exit_code, "failure_kind": error.failure_kind})
+        return error.exit_code
     except Exception:
-        log.exception("etl %s failed", command)
-        return 1
+        log.exception("etl %s failed", command, extra={"exit_code": EXIT_ERROR, "failure_kind": "error"})
+        return EXIT_ERROR
 
 
 def _run(args: RunArgs) -> int:
     job = jobs.load(args.job)
     logs.include(job.module.partition(".")[0])
     settings = Settings()
-    request = runs.Request(args.params, args.interval, args.data, args.labels, publish=args.publish, again=args.again, git_sha=os.environ.get("ETL_GIT_SHA"))
-    result = runs.run(job, settings, request, snapshot_root=settings.snapshots())
-    return 0 if result.ok and (result.record.status == "published" or not args.publish) else 1
+    attempt = _int_env("AIRFLOW_CTX_TRY_NUMBER", default=1)
+    max_attempts = _int_env("AIRFLOW_CTX_MAX_TRIES", default=1)
+    sla_risk = args.labels.get("sla_risk", "").lower() in {"1", "true", "yes"}
+    request = runs.Request(
+        args.params, args.interval, args.data, args.labels, publish=args.publish, again=args.again, git_sha=os.environ.get("ETL_GIT_SHA"), attempt=attempt, max_attempts=max_attempts, sla_risk=sla_risk
+    )
+    snapshot_root = _snapshot_root(settings, job)
+    result = runs.run(job, settings, request, snapshot_root=snapshot_root)
+    if result.ok and (result.record.status == "published" or not args.publish):
+        return EXIT_OK
+    return result.exit_code if result.exit_code != EXIT_OK else EXIT_ERROR
+
+
+def _snapshot_root(settings: Settings, job: jobs.Job) -> snapshots.Root:
+    if settings.snapshot_root is not None:
+        return settings.snapshots()
+    if settings.environments is not None and settings.environment is not None:
+        env = environments.read(settings.environments, settings.environment, relative_to=jobs.repo_root(job.directory))
+        if (resolved := env.resolved_snapshot_root()) is not None:
+            return snapshots.Root.at(resolved)
+    return settings.snapshots()
+
+
+def _int_env(name: str, *, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.isdigit():
+        return default
+    return max(int(raw), 1)
 
 
 def _replay(args: ReplayArgs) -> int:
@@ -186,7 +243,7 @@ def _replay(args: ReplayArgs) -> int:
     root = Settings().snapshots()
     result, diffs = runs.replay(job, snapshots.find(root, args.run_id, job.name), params=args.params, snapshot_root=root)
     _print({"run_id": result.record.run_id, "replay_of": args.run_id, "status": result.record.status, "reasons": result.record.reasons, "differences": [vars(entry) for entry in diffs]})
-    return 0 if result.ok else 1
+    return EXIT_OK if result.ok else result.exit_code
 
 
 def _resume(args: ResumeArgs) -> int:
@@ -215,19 +272,44 @@ def describe(job: jobs.Job) -> dict[str, object]:
     return {
         "job": job.name,
         "module": job.module,
+        "meta": meta_mod.summary(job.meta),
+        "produces": list(meta_mod.derived_produces(job.outputs, job.meta)),
+        "retry_safe": meta_mod.effective_retry_safe(job.outputs, job.meta),
         "params": job.params.model_json_schema(),
         "inputs": {name: {"source": dataset.describe(), "empty": dataset.empty, "columns": _columns(dataset.row.columns)} for name, dataset in job.inputs.declared().items()},
-        "outputs": {
-            name: {
-                "database": table.target.database,
-                "table": table.target.table,
-                "write": type(table.target.write).__name__,
-                "key": list(table.target.key) if table.target.key is not None else None,
-                "columns": _columns(table.target.row.columns),
-            }
-            for name, table in job.outputs.declared().items()
-        },
+        "outputs": {name: _describe_output(sink) for name, sink in job.outputs.declared().items()},
         "check": job.check is not None,
+    }
+
+
+def _describe_output(sink: OutputSink) -> dict[str, object]:
+    if isinstance(sink, Table):
+        return {
+            "kind": "table",
+            "database": sink.target.database,
+            "table": sink.target.table,
+            "write": type(sink.target.write).__name__,
+            "key": list(sink.target.key) if sink.target.key is not None else None,
+            "columns": _columns(sink.target.row.columns),
+        }
+    if isinstance(sink, FileSink):
+        return {
+            "kind": "file",
+            "destination": sink.target.destination,
+            "path": sink.target.path,
+            "format": sink.target.format,
+            "write": type(sink.target.write).__name__,
+            "key": list(sink.target.key) if sink.target.key is not None else None,
+            "columns": _columns(sink.target.row.columns),
+        }
+    return {
+        "kind": "http",
+        "destination": sink.target.destination,
+        "path": sink.target.path,
+        "method": sink.target.method,
+        "idempotent": sink.target.idempotent,
+        "key": list(sink.target.key) if sink.target.key is not None else None,
+        "columns": _columns(sink.target.row.columns),
     }
 
 
@@ -248,7 +330,7 @@ def _ddl(args: DdlArgs) -> int:
         msg = "give a job, or --ledger TABLE"
         raise ValueError(msg)
     job = jobs.load(args.job)
-    sys.stdout.write("\n".join(ddl.create_table(table.target, args.dialect) for table in job.outputs.declared().values()))
+    sys.stdout.write("\n".join(ddl.create_table(table.target, args.dialect) for table in job.outputs.tables().values()))
     return 0
 
 
@@ -272,6 +354,15 @@ def _sync() -> int:
 
 def _docs(args: DocsArgs) -> int:
     sys.stdout.write(docs.read(args.page) if args.page is not None else "\n".join(docs.pages()) + "\n")
+    return 0
+
+
+def _manifest(args: ManifestArgs) -> int:
+    data = manifest.export_manifest(args.jobs or None, environments_path=args.environments, environment=args.environment, image=args.image, output=args.output)
+    if args.output is not None:
+        log.info("wrote manifest", extra={"output": str(args.output), "jobs": len(data["jobs"]) if isinstance(data["jobs"], list) else 0})
+    else:
+        _print(data)
     return 0
 
 

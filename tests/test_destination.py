@@ -1,7 +1,8 @@
 from datetime import datetime
 from decimal import Decimal
 
-import polars as pl
+import pandas as pd
+import pyarrow as pa
 import pytest
 from builders import Price, prices
 
@@ -76,4 +77,6 @@ def test_an_integer_beyond_its_column_is_refused() -> None:
 
     target = Target(Count, "warehouse", "counts", etl.Append())
     spec = TableSpec("mssql", "counts", {"n": column("n", "SMALLINT")})
-    assert check_values(target, spec, Changes(insert=pl.DataFrame({"n": [40_000]}))) == ["insert: n: values from 40000 to 40000, beyond SMALLINT's -32768 to 32767"]
+    assert check_values(target, spec, Changes(insert=pd.DataFrame({"n": pd.Series([40_000], dtype=pd.ArrowDtype(pa.int64()))}))) == [
+        "insert: n: values from 40000 to 40000, beyond SMALLINT's -32768 to 32767"
+    ]

@@ -59,13 +59,14 @@ written them.
 
 ## Exact values
 
-Data that moves between systems has to arrive as it left. Frames are polars, whose types are strict: integers with
-nulls stay integers, decimals keep their precision and scale, and datetimes carry their zone. A row's types are checked
-at every boundary, in both directions, and a conversion is allowed only where nothing is lost. polars itself rounds a
-decimal cast to a smaller scale and truncates one cast to an integer, so the framework casts back and compares rather
-than trusting the cast. Floats never become decimals implicitly; the transform rounds, as the data needs. The
-destination is checked too, against what the database says the table is: a string longer than its column, or a time
-finer than `DATE` keeps, stops the run before the database would truncate it or fail halfway.
+Data that moves between systems has to arrive as it left. Per ADR 0001, frames are `pandas.DataFrame` where float
+columns are numpy `float64`, every other column is Arrow-backed (`pd.ArrowDtype`), and no column is `object`: integers
+with nulls stay `int64[pyarrow]`, decimals keep their exact `decimal128(p, s)[pyarrow]` precision and scale, dates stay
+`date32[day][pyarrow]`, and datetimes stay UTC `timestamp[us, tz=UTC][pyarrow]`. A row's types are checked at every
+boundary, in both directions, and a conversion is allowed only where nothing is lost: `rows.conform` refuses silent
+rounding, truncation, overflow, or implicit float-to-decimal casts. The destination is checked too, against what the
+database says the table is: a string longer than its column, or a time finer than `DATE` keeps, stops the run before
+the database would truncate it or fail halfway.
 
 ## Snapshots, replay and regression
 

@@ -108,7 +108,8 @@ class Outputs(etl.Outputs):
 
 
 def transform(inputs: Inputs, params: Params) -> Outputs:
-    new = inputs.prices.join(inputs.current, on="security_id", how="anti")
+    known = set(inputs.current["security_id"].tolist())
+    new = inputs.prices.loc[~inputs.prices["security_id"].isin(known)].reset_index(drop=True)
     return Outputs(prices=etl.Changes(insert_new=new))
 ```
 

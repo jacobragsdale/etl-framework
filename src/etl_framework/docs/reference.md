@@ -1,214 +1,174 @@
 # Reference
 
-The job contract, the commands, the settings and the files of etl-framework 0.1.
+The job contract, Arrow-backed pandas rows, inputs, sinks, `Meta`, exit codes, alerting, commands, settings and files
+of etl-framework.
 
 ## Job module
 
 A job is a module, `jobs/JOB/job.py` in a job repo, listed as an entry point in the `etl_framework.jobs` group of the
-repo's `pyproject.toml`. The entry point's name is the job's name in snapshots, logs and the ledger; a module that is
-not listed is named by its module path. The module exports:
+repo's `pyproject.toml`. The entry point's name is the job's name in snapshots, logs, manifests and the ledger; a
+module that is not listed is named by its module path. The module exports:
 
 | Name | Required | What it is |
 |---|---|---|
+| `Meta` | yes (checked by Architecture tests) | An `etl.Meta(...)` operational contract: owner, tier, SLA, runbook, Asset URIs, schedule, retry safety. |
 | `Params` | yes | A subclass of `etl.Params`: the job's parameters. |
-| `Inputs` | yes | A subclass of `etl.Inputs`: one `Query` or `File` attribute per dataset. |
-| `Outputs` | yes | A subclass of `etl.Outputs`: one `Table` attribute per table written. |
-| `transform(inputs, params)` | yes | Returns an instance of `Outputs`, with every declared output by name. |
-| `check(inputs, outputs, params)` | no | Returns a list of reasons not to write; an empty list writes. |
+| `Inputs` | yes | A subclass of `etl.Inputs`: one `Query`, `File` or `Http` attribute per dataset. |
+| `Outputs` | yes | A subclass of `etl.Outputs`: one `Table`, `FileSink` or `HttpSink` attribute per output sink. |
+| `transform(inputs, params)` | yes | Pure function returning an instance of `Outputs`, with every declared output by name. |
+| `check(inputs, outputs, params)` | no | Returns a list of reasons not to publish; may raise `etl.NotReady` to defer or `etl.InvalidData` to fail fast. |
 
-The module, and everything it imports, must not reach a database driver, an HTTP client, storage, or the run loop's
-modules; the contract tests list the import chain if it does. `main.py` and tests are not job code.
+The module, and everything it imports, must not reach a database driver, an HTTP client, alerting, storage, or the run
+loop's modules; the Architecture tests list the import chain if it does. `main.py` and tests are not job code.
 
-## Rows
+## Operational contract (`Meta`)
 
-A row is a subclass of `etl.Row` with one annotated attribute per column, in column order. It is never instantiated.
+```python
+Meta = etl.Meta(
+    owner=etl.Owner(team="Fixed Income Quant", primary="jacob", backup="zach", slack="#fi-etl-alerts", email=("fi-quant@example.com",)),
+    tier="standard",  # "critical" | "standard" | "best_effort"
+    sla=etl.Sla(deadline=time(7, 30), timezone="America/New_York", warn_before_minutes=15),
+    runbook=etl.Runbook(impact="...", upstream="...", steps=("...",), url=None),
+    consumes=("etl://source/dbo.trades",),
+    produces=(),  # extra Asset URIs beyond auto-derived Outputs sinks
+    schedule="0 6 * * 1-5",
+    retry_safe=None,  # None derives from Outputs; False prevents blind Airflow auto-retries
+    blast_radius=(),
+)
+```
 
-| Annotation | Frame type | Requires |
-|---|---|---|
-| `int` | `Int64` | |
-| `float` | `Float64` | |
-| `Annotated[Decimal, etl.Precision(P, S)]` | `Decimal(P, S)` | `1 <= P <= 38`, `0 <= S <= P` |
-| `str`, or `Annotated[str, etl.MaxLength(N)]` | `String` | `N >= 1` |
-| `bool` | `Boolean` | |
-| `date` | `Date` | |
-| `Annotated[datetime, etl.Zone(NAME)]` | `Datetime("us", "UTC")` | an IANA zone name |
+`Owner` requires a non-empty `team`, `primary`, and at least one of `slack` or `email`. `Runbook` requires a non-empty
+`impact`. `tier="critical"` jobs must also declare `sla` and non-empty `runbook.steps`.
+
+## Rows (ADR 0001)
+
+A row is a subclass of `etl.Row` with one annotated attribute per column, in column order. Frames are
+`pandas.DataFrame` where float columns are numpy `float64`, every other column is Arrow-backed (`pd.ArrowDtype`), and
+no column is `object`. `Row.schema()` returns the pandas dtype mapping and `Row.arrow_schema()` returns the canonical
+`pyarrow.Schema`.
+
+| Annotation | Pandas dtype | PyArrow type | Requires |
+|---|---|---|---|
+| `int` | `int64[pyarrow]` | `int64` | |
+| `float` | `float64` (numpy) | `double` | |
+| `Annotated[Decimal, etl.Precision(P, S)]` | `decimal128(P, S)[pyarrow]` | `decimal128(P, S)` | `1 <= P <= 38`, `0 <= S <= P` |
+| `str`, or `Annotated[str, etl.MaxLength(N)]` | `string[pyarrow]` | `string` | `N >= 1` |
+| `bool` | `bool[pyarrow]` | `bool` | |
+| `date` | `date32[day][pyarrow]` | `date32[day]` | |
+| `Annotated[datetime, etl.Zone(NAME)]` | `timestamp[us, tz=UTC][pyarrow]` | `timestamp[us, tz=UTC]` | an IANA zone name |
 
 `T | None`, or `Annotated[T, ...] | None`, makes a column nullable. A column name is lower-case letters, digits and
 underscores, starting with a letter or an underscore. `Zone` names the zone a datetime's naive values are in, in
 sources and destinations; in a frame, every datetime is UTC.
 
-Every frame that enters or leaves a job is conformed to its row:
+Every frame that enters or leaves a job passes through `rows.conform`:
 
-- Its columns must be exactly the row's, matched without regard to case.
-- A value converts only without loss: an integer type to `int`, a decimal or integer to a `Decimal` whose cast back is
-  unchanged, a datetime at midnight to `date`, `0` and `1` to `bool`, text to any type. A float never converts to an
-  `int` or a `Decimal`.
-- A naive datetime from a source is read in its column's zone. A naive datetime in a transform's output is refused.
+- Its columns must match the row's exactly, matched without regard to case.
+- A value converts only without loss: an integer type to `int`, a decimal or integer to a `Decimal` whose exact cast
+  preserves every digit, a datetime at midnight to `date`, `0` and `1` to `bool`, text to any type. A float never
+  converts to an `int` or a `Decimal`.
+- A naive datetime from a source is localized in its column's zone (raising on ambiguous or nonexistent DST times). A
+  naive datetime in a transform's output is refused.
 - Non-null columns have no nulls, floats are finite, and strings are at most their `MaxLength`.
 
 ## Inputs
 
 ### `etl.Query(row, *, database, sql, empty)`
 
-Rows a SQL file selects from a database.
+Rows a SQL file selects from a database configured via `environments.toml` (`[environments.<env>.sources.NAME]`) or
+`ETL_DATABASES__NAME__*`. Binds only the run's interval as naive UTC datetimes: `%(interval_start)s` /
+`%(interval_end)s` in SQL Server, `:interval_start` / `:interval_end` in Oracle.
 
-| Parameter | Type | Description |
-|---|---|---|
-| `row` | `type[etl.Row]` | The rows' columns. |
-| `database` | `str` | The database's name, as `ETL_DATABASES__NAME__*` configures it. |
-| `sql` | `str` | The SQL file, relative to the file that declares the query. |
-| `empty` | `"fail"` or `"allow"` | Whether a run may continue when the query returns no rows. |
+### `etl.File(row, *, path, empty, source=None)`
 
-A query binds only the run's interval, as naive UTC datetimes: `%(interval_start)s` and `%(interval_end)s` in SQL
-Server, `:interval_start` and `:interval_end` in Oracle. A query that names them in a run without an interval fails.
-An Oracle `NUMBER` without a precision arrives as a float; cast it in the query for a `Decimal` column.
+A `.csv` or `.parquet` file by path, URL, or named `file` source in `environments.toml`. `{start}` and `{end}` in
+`path` format the interval's ends. CSV values are read as raw text and converted by `rows.conform`; empty fields are
+null.
 
-### `etl.File(row, *, path, empty)`
+### `etl.Http(row, *, source, path, empty, method="GET", params=None, records_path=None)`
 
-A `.csv` or `.parquet` file, by a path relative to the declaring file, or a URL that `pyarrow.fs` reads. `{start}` and
-`{end}` in `path` format the interval's ends, as `rates/{start:%Y-%m-%d}.csv`. A CSV's values are read as text and
-converted by the row; an empty field is null.
+Rows fetched as JSON records from a named `http` source in `environments.toml`. `{start}` and `{end}` format in both
+`path` and `params`. Set `records_path="data.items"` when the array is nested inside an envelope object. Transport
+errors, timeouts, and HTTP 429/502/503/504 raise `Unavailable` (exit code `3`); 4xx responses raise `InvalidData`
+(exit code `4`).
 
 ### A run on files
 
 A run given a folder of files (`--data DIR`, or `data=` from Python) reads each dataset that has `NAME.csv` or
-`NAME.parquet` there instead of its source. A folder with both for one dataset is an error.
-
-### `Inputs` instances
-
-`inputs.NAME` is the dataset's frame, `inputs.frames` maps every name to its frame, and `inputs.interval` is the run's
-`etl.Interval`, or `None`.
+`NAME.parquet` there instead of its source.
 
 ## Outputs
 
 ### `etl.Table(row, *, database, table, write, key=None)`
 
-| Parameter | Type | Description |
-|---|---|---|
-| `row` | `type[etl.Row]` | The table's columns that the job writes. |
-| `database` | `str` | The database's name. |
-| `table` | `str` | `TABLE` or `SCHEMA.TABLE`: letters, digits, underscores and `$`, never quoted. |
-| `write` | a write mode | How the table is written. |
-| `key` | `tuple[str, ...]` or `None` | The columns that identify a row; none of them may be nullable. |
+Writes to a SQL Server or Oracle table in one transaction per database, alongside a ledger row per table.
 
-### Write modes
-
-The core writes a table through four operations, applied in one transaction in this order: delete, upsert, insert of
-new keys, insert. Each write mode makes them from the frame the transform returns:
-
-| Mode | Operations | Needs `key` | Rerun leaves the table unchanged |
+| Mode | Operations | Needs `key` | Derived `retry_safe` |
 |---|---|---|---|
-| `etl.Append()` | insert | no | no: the ledger refuses a second publish of an overlapping interval |
-| `etl.Replace()` | delete every row, insert | no | yes |
-| `etl.ReplaceWhere(interval=COLUMN, matching=(COLUMN, ...))` | delete rows whose `interval` column is in the run's interval and whose `matching` columns equal a row of the frame's, insert | no | yes |
-| `etl.Upsert()` | update rows whose key exists, insert the rest | yes | yes |
-| `etl.InsertNew()` | insert rows whose key does not exist | yes | yes |
-| `etl.Manual()` | the `Changes` the transform returns | for an upsert or an insert of new keys | when every insert is inside the delete |
+| `etl.Append()` | insert | no | `False` (ledger refuses overlapping interval unless `--again`) |
+| `etl.Replace()` | delete every row, insert | no | `True` |
+| `etl.ReplaceWhere(interval=COLUMN, matching=(COLUMN, ...))` | delete matching/interval rows, insert | no | `True` |
+| `etl.Upsert()` | update existing keys, insert new keys | yes | `True` |
+| `etl.InsertNew()` | insert keys not in table | yes | `True` |
+| `etl.Manual()` | `Changes` returned by `transform` | for upsert/insert_new | `False` (override on `Meta` if idempotent) |
 
-`ReplaceWhere` names `interval`, `matching`, or both. Its `interval` column is a `date` or a `datetime`; a date compares
-as its midnight UTC. Its `matching` columns may not be nullable.
+### `etl.FileSink(row, *, path, format=None, write=Replace(), destination=None, key=None)`
 
-### `etl.Changes(delete=None, upsert=None, insert_new=None, insert=None)`
+Writes a conformed frame atomically (write to temporary file, rename into place) as `"parquet"`, `"csv"`, `"json"`, or
+`"xlsx"` (inferred from extension when `format=None`), plus a companion `.FILENAME.etl-ledger.json` sidecar recording
+`run_id`, `interval`, `rows`, `sha256`, and `rerun_safe`. `Replace()` is `retry_safe=True`; `Append()` refuses
+overlapping intervals unless `--again` and is `retry_safe=False`.
 
-What a `Manual()` table's transform returns. `delete` is an `etl.Delete(within=None, matching=None)`: rows in
-`within`, an `etl.Range(column, start, end)` with zone-aware ends, and matching a row of `matching`, a frame of some of
-the row's columns. `etl.Delete()` deletes every row. The other three are frames of the table's row.
+### `etl.HttpSink(row, *, destination, path, method="POST", idempotent=True, idempotency_header="Idempotency-Key", batch_size=1000, key=None)`
 
-### Checks on every output
+Posts conformed records in JSON batches to a named `http` destination in `environments.toml`. When `idempotent=True`,
+attaches a deterministic SHA-256 `Idempotency-Key` header per `(job, output, interval, batch)` and sets
+`retry_safe=True`. When `idempotent=False`, forces `retry_safe=False` so Airflow never blindly auto-retries.
 
-A run writes nothing when any of these holds, and lists each in `run.json`'s `reasons`:
+## Structured exit codes
 
-- A frame does not conform to its row.
-- A key appears more than once across the upsert, the insert of new keys, and the insert.
-- An inserted row is outside the delete, so a rerun would insert it twice.
-- A delete matches on a null.
-- `ReplaceWhere(interval=...)` runs without an interval.
-- The destination table lacks a row's column, fills it itself (identity, computed or virtual), cannot hold its type
-  exactly, or requires a column the row leaves out.
-- A value does not fit its column: a string longer than its length, a number its precision cannot hold, an integer
-  beyond its type's range, a null in a `NOT NULL` column, or a fraction of a second that `DATE`, `DATETIME` or
-  `SMALLDATETIME` drops.
-- The job's `check` returns a reason, or raises.
+| Exit code | Exception / Failure kind | Airflow 3 action |
+|---|---|---|
+| `0` | Success (`checked` or `published`) | Emit declared `produces` Assets. |
+| `1` | `EtlError` / unexpected code, config, usage error, or `partial` publish | Fail fast; inspect `run.json` or run `etl resume`. |
+| `2` | `etl.NotReady` (`empty="fail"` or readiness check) | Defer/reschedule cleanly without false-alarm paging. |
+| `3` | `etl.Unavailable` (transient DB/HTTP/network outage) | Auto-retry with exponential backoff when `retry_safe=True`. |
+| `4` | `etl.InvalidData` / `etl.CheckFailed` (bad upstream data, schema mismatch, check failed) | Fail fast, save snapshot + reasons, never retry. |
 
-The destination checks run only where the database is configured.
+## Alerting (`etl_framework.alerts`)
 
-## Params
-
-A subclass of `etl.Params` is a strict pydantic model: an unknown key is refused, and no value is coerced. A run reads
-one JSON file of params. A field's docstring is its description in `etl describe`.
-
-## Interval
-
-`START..END`, half-open. Each end is a date, meaning its midnight UTC, or an ISO datetime with an offset or `Z`, as
-`2026-11-05..2026-11-06` or `2026-11-05T06:00Z..2026-11-05T07:00Z`. A job that has no notion of an interval runs
-without one.
+Configure `[environments.<env>.alerting]` in `environments.toml` with `notifiers` (`slack`, `email`, or custom
+`package.module:ClassName` adapters), `routes` (filtering by `tiers`, `owners`, `events`), and `policy`
+(`suppress_dry_run=True`, `suppress_retriable_unavailable=True`, `notify_not_ready_after_attempt`,
+`notify_on_success=False`). `SlackNotifier` emits Block Kit blocks plus machine-readable JSON `metadata` for automated
+Cloud Agent triage; `EmailNotifier` sends plain-text + HTML via SMTP.
 
 ## Commands
 
 | Command | Does |
 |---|---|
-| `etl run JOB --params FILE [--interval START..END] [--data DIR] [--label KEY=VALUE]... [--publish] [--again]` | Runs a job, saves its snapshot, and with `--publish` writes its changes. `--again` publishes an `Append()` table for an interval the ledger already has. |
-| `etl replay JOB RUN_ID [--params FILE]` | Runs a saved run's transform again on its inputs; prints the replay's status, reasons and differences as JSON. |
-| `etl resume JOB RUN_ID` | Writes a partly published run's changes to each database whose ledger lacks the run. |
-| `etl regress JOB [--last N] [--label KEY=VALUE]... [--snapshots ROOT]` | Replays the job's last `N` (default 10) published runs whose labels include every `--label`; prints each run's differences as JSON. |
-| `etl describe JOB` | Prints the job's params schema, inputs and outputs as JSON. |
-| `etl list` | Prints the jobs the installed packages list, by name. |
-| `etl ddl JOB --dialect mssql\|oracle` | Prints `CREATE TABLE` for each of the job's tables. |
-| `etl ddl --ledger TABLE --dialect mssql\|oracle` | Prints `CREATE TABLE` and `CREATE INDEX` for the ledger. |
-| `etl new repo REPO JOB [--dir DIR] [--index URL \| --framework-path PATH]` | Makes a job repo with one job, runs `git init` and `uv sync`. Without either option, etl-framework comes from its GitHub tag. |
-| `etl new job NAME` | Adds a job to the repo in the working directory. |
-| `etl sync` | Rewrites `AGENTS.md`'s etl-framework block and `.agents/skills/etl-*` from the installed version. |
-| `etl docs [PAGE]` | Lists the docs, or prints one. |
+| `etl run JOB --params FILE [--interval START..END] [--data DIR] [--label KEY=VALUE]... [--publish] [--again]` | Runs a job, saves its snapshot, publishes with `--publish`, dispatches configured alerts, and exits `0/1/2/3/4`. |
+| `etl replay JOB RUN_ID [--params FILE]` | Replays a saved run's inputs with current code; prints status, reasons and diffs as JSON. |
+| `etl resume JOB RUN_ID` | Finishes publishing a `partial` run from its saved snapshot. |
+| `etl regress JOB [--last N] [--label KEY=VALUE]... [--snapshots ROOT]` | Replays recent published runs and reports diffs as JSON (exits `1` if anything changed). |
+| `etl manifest [JOBS...] [--environments FILE] [--environment ENV] [--image IMAGE] [--output FILE]` | Exports deterministic `jobs-manifest.json` for Airflow 3 DAGs and Kustomize env/secret validation. |
+| `etl describe JOB` | Prints `meta`, `produces`, `retry_safe`, `params`, `inputs` and `outputs` as JSON. |
+| `etl list` | Prints every registered `etl_framework.jobs` entry point. |
+| `etl ddl JOB --dialect mssql\|oracle` | Prints `CREATE TABLE` for each SQL `Table` output. |
+| `etl ddl --ledger TABLE --dialect mssql\|oracle` | Prints `CREATE TABLE` and `CREATE INDEX` for the SQL ledger. |
+| `etl new repo REPO JOB [--dir DIR] [--index URL \| --framework-path PATH]` | Scaffolds a new job repo. |
+| `etl new job NAME` | Scaffolds a new job in the current repo. |
+| `etl sync` | Rewrites `AGENTS.md`'s etl-framework block and `.agents/skills/etl-*`. |
+| `etl docs [PAGE]` | Lists docs or prints one. |
 
-`JOB` is an entry point name or a module path. `replay`, `resume` and `regress` find runs under
-`ETL_SNAPSHOT_ROOT`.
+## Settings and `environments.toml`
 
-| Exit code | Meaning |
-|---|---|
-| `0` | The command did what it says: a run without `--publish` was `checked`, a run with it `published`. |
-| `1` | A run failed, was refused, or published partly; a regression found differences; or the command raised. |
-| `2` | The command line did not parse. |
+Set `ETL_ENVIRONMENTS` (path or `package:file.toml`) and `ETL_ENVIRONMENT` (`dev`, `qa`, `prod`) to configure named
+sources (`mssql`, `oracle`, `file`, `http`, or `package.module:ClassName` adapters), destinations, and alerting with
+lazy `${VAR}` substitution from environment variables or Kustomize Secrets.
 
-## Python API
-
-`etl.run(job, *, params, interval=None, env=".env", data=None, labels=None, snapshot_root=None)` runs a job module
-without publishing and returns its result: `result.record` is its `RunRecord`, `result.inputs` its frames, and
-`result.changes(NAME)` a table's `Changes`. `etl.replay(job, run_id, *, params=None, env=None, snapshot_root=None)`
-returns the replay's result and its differences.
-
-Paths are relative to the job's folder. `env` names a settings file, looked for in the job's folder and each folder
-above it up to the repo's root; its variables are set for the call alone, and the process's environment overrides them. Snapshots are saved in the repo's
-`snapshots/`. `replay` looks for the run there, then under the settings file's `ETL_SNAPSHOT_ROOT`. Given `data` and
-no `interval`, `run` uses the fixture's interval from `fixture.json`.
-
-## Settings
-
-Settings come only from environment variables, which a settings file can hold.
-
-| Variable | Description |
-|---|---|
-| `ETL_SNAPSHOT_ROOT` | Where `etl run` saves snapshots and the other commands find runs: a path, or a URL `pyarrow.fs` reads and writes. Required by the commands. |
-| `ETL_DATABASES__NAME__KIND` | `mssql` or `oracle`. |
-| `ETL_DATABASES__NAME__TIMEOUT_S` | Seconds a statement may take; a login waits at most 30. |
-| `ETL_DATABASES__NAME__MAX_ROWS` | The most rows a query may return before the run fails. |
-| `ETL_DATABASES__NAME__CONNECTION_STRING` | SQL Server: the reading login's connection string. |
-| `ETL_DATABASES__NAME__ISOLATION` | SQL Server: `snapshot` or `read_committed`. Oracle: `read_only` or `read_committed`. |
-| `ETL_DATABASES__NAME__WRITE__CONNECTION_STRING` | SQL Server: the writing login's connection string. |
-| `ETL_DATABASES__NAME__DSN`, `__USER`, `__PASSWORD` | Oracle: the reading login. |
-| `ETL_DATABASES__NAME__MODE` | Oracle: `thin` or `thick`. |
-| `ETL_DATABASES__NAME__CLIENT_LIB_DIR` | Oracle, thick mode: where Oracle Instant Client is, if not on the library path. |
-| `ETL_DATABASES__NAME__WRITE__USER`, `__WRITE__PASSWORD` | Oracle: the writing login. |
-| `ETL_DATABASES__NAME__WRITE__LEDGER` | The ledger table in that database. |
-| `ETL_LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING` or `ERROR`. |
-| `ETL_LOG_FORMAT` | `json` (the commands' default) or `text` (the Python API's default). |
-| `ETL_GIT_SHA` | The job repo's commit, which `run.json` records; the generated `Dockerfile` sets it. |
-
-`NAME` is the database's name in upper case. A database without a `WRITE` block can be read and never written. A
-field a database's block does not have is an error; a variable the framework does not read is ignored.
-
-With `snapshot` or `read_only` isolation, every query a run makes on that database sees one moment. SQL Server's
-database must allow snapshot isolation. Oracle's `read_only` fails with ORA-01466 on a table whose definition changed in
-the seconds before the run began, which a `TRUNCATE` does.
+Legacy `ETL_DATABASES__NAME__*` environment variables remain fully supported alongside `ETL_SNAPSHOT_ROOT`,
+`ETL_LOG_LEVEL`, `ETL_LOG_FORMAT`, `ETL_GIT_SHA`, `AIRFLOW_CTX_TRY_NUMBER`, and `AIRFLOW_CTX_MAX_TRIES`.
 
 ## Snapshot files
 
@@ -220,39 +180,15 @@ ETL_SNAPSHOT_ROOT/JOB/RUN_ID/
   outputs/NAME/upsert.parquet, insert_new.parquet, insert.parquet, delete_matching.parquet
 ```
 
-A snapshot is written whole, under a hidden name renamed into place, before anything is published; `run.json` is
-rewritten after publishing. Run ids are UUIDv7s, so they sort by start time.
+`run.json` records `run_id`, `job`, `module`, `version`, `git_sha`, `started_at`, `finished_at`, `interval`,
+`params_path`, `params_sha256`, `labels`, `data`, `replay_of`, `status`, `owner`, `tier`, `meta`, `exit_code`,
+`failure_kind`, `inputs`, `outputs`, `reasons`, `error`, and `publishes`.
 
-`run.json` holds the run's `run_id`, `job`, `module`, `version`, `git_sha`, `started_at`, `finished_at`, `interval`,
-`params_path`, `params_sha256`, `labels`, `data`, `replay_of`, `status`, `inputs` (each dataset's source, rows and
-read time), `outputs` (each table's database, table, write mode, delete and rows by operation), `reasons`, `error`,
-and `publishes` (each database's status, time, counts and error).
+## Testing (`etl_framework.testing`)
 
-| `status` | Meaning |
-|---|---|
-| `failed` | An error, or at least one reason not to write. |
-| `checked` | Every check passed; the run did not publish. |
-| `published` | Every database the job writes committed. |
-| `partial` | Some databases committed and one failed; `etl resume` finishes it. |
-
-## Ledger
-
-One table per database a job writes, created from `etl ddl --ledger`. Each publish adds one row per table, in the
-transaction that wrote the table: `run_id`, `job`, `output`, `table_name`, `interval_start`, `interval_end` (naive
-UTC), `rerun_safe`, `deleted`, `upserted`, `inserted_new`, `inserted` (as the database counted), `published_at`
-(naive UTC), and `etl_version`. Its key is `(run_id, output)`.
-
-## Testing
-
-`etl_framework.testing` holds:
-
-- `ContractTests`: a test class to subclass with `job = job`. It checks that `params/default.json` validates, that
-  the job runs on `tests/fixture` with every check passing, and that `job.py` cannot reach I/O through its imports.
-  Set `params` or `fixture` on the subclass for other paths, relative to the job's folder.
-- `frame(row, *rows)`: a frame of `row` from partial rows, conformed as a load conforms it; a column a row leaves out
-  is null.
-- `inputs(Inputs, *, interval=None, **frames)`: an `Inputs` instance; a dataset not given has no rows.
-- `check_params`, `check_fixture`, `check_imports`, `check_agent_files`: the contract tests' checks, as functions.
-
-A fixture is a folder with one `NAME.csv` or `NAME.parquet` per dataset and a `fixture.json` that gives its interval,
-as `{"interval": "2026-11-05..2026-11-06"}`, or `{"interval": null}`.
+- `ContractTests`: subclass with `job = job`. Runs Architecture tests (`check_meta`, `check_params`, `check_imports`)
+  and Conformance tests (`check_fixture`, `check_idempotency` verifying determinism and publish-twice idempotency across
+  SQL, `FileSink`, and `HttpSink`).
+- `frame(row, *rows)`: builds a conformed ADR 0001 Arrow-backed pandas DataFrame from partial rows.
+- `inputs(Inputs, *, interval=None, **frames)`: builds an `Inputs` instance (omitted datasets are empty frames).
+- `check_meta`, `check_params`, `check_fixture`, `check_idempotency`, `check_imports`, `check_agent_files`.

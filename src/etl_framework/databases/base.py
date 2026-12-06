@@ -4,6 +4,7 @@ the run writes there, and the ledger row of each, has been written. Identifiers 
 names and a table's name, which `etl_framework.rows` and `etl_framework.outputs` restrict to letters, digits,
 underscores and `$`, so they are never quoted and never come from data; every value is bound."""
 
+import math
 import re
 from collections.abc import Iterator
 from contextlib import AbstractContextManager
@@ -12,9 +13,13 @@ from datetime import datetime
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
-import polars as pl
+import numpy as np
+import pandas as pd
+import pyarrow as pa
 
+from etl_framework import _arrow
 from etl_framework.destination import TableSpec
+from etl_framework.errors import InvalidData
 from etl_framework.interval import Interval
 from etl_framework.outputs import Changes, Target
 
@@ -24,7 +29,7 @@ WRITE_ROWS = 50_000
 """Rows per batched statement when writing, so a large table's binds never need one buffer for all of it."""
 
 
-class TooManyRowsError(ValueError):
+class TooManyRowsError(InvalidData):
     def __init__(self, what: str, max_rows: int) -> None:
         super().__init__(f"{what} returned more than {max_rows} rows, the database's max_rows: is a filter missing, or does the limit need raising?")
 
@@ -55,7 +60,7 @@ class LedgerEntry:
 
 
 class Reader(Protocol):
-    def fetch(self, sql: str, interval: Interval | None, *, what: str) -> pl.DataFrame:
+    def fetch(self, sql: str, interval: Interval | None, *, what: str) -> pd.DataFrame:
         """The rows a query returns, its columns as the driver typed them, binding the interval where it names it."""
         ...
 
@@ -127,14 +132,33 @@ def binds_named(sql: str, pattern: str, interval: Interval | None, *, what: str)
     return {name: binds[name] for name in names}
 
 
-def for_writing(target: Target, frame: pl.DataFrame) -> pl.DataFrame:
+def for_writing(target: Target, frame: pd.DataFrame) -> pd.DataFrame:
     """A frame's values as the database stores them: each datetime as a naive time in its column's zone."""
-    converted = [
-        pl.col(column.name).dt.convert_time_zone(column.zone).dt.replace_time_zone(None)
-        for column in target.row.columns
-        if column.kind == "datetime" and column.name in frame.columns and column.zone is not None
-    ]
-    return frame.with_columns(converted) if converted else frame
+    updates: dict[str, pd.Series] = {}
+    for column in target.row.columns:
+        if column.kind == "datetime" and column.name in frame.columns and column.zone is not None:
+            arr = pa.array(frame[column.name].array, type=pa.timestamp("us", tz="UTC"))
+            local = _arrow.local_timestamp(_arrow.cast_array(arr, pa.timestamp("us", tz=column.zone)))
+            updates[column.name] = pd.Series(local, dtype=pd.ArrowDtype(pa.timestamp("us")), name=column.name)
+    if not updates:
+        return frame
+    return frame.assign(**updates)
+
+
+def rows_for_driver(frame: pd.DataFrame) -> list[tuple[object, ...]]:
+    """Convert a frame slice to Python row tuples with exact scalars and `None` for nulls/NaNs."""
+    if not len(frame):
+        return []
+    columns: list[list[object]] = []
+    for name in frame.columns:
+        series = frame[name]
+        if isinstance(series.dtype, pd.ArrowDtype):
+            columns.append(pa.array(series.array, type=series.dtype.pyarrow_dtype).to_pylist())
+        elif isinstance(series.dtype, np.dtype) and np.issubdtype(series.dtype, np.floating):
+            columns.append([None if math.isnan(value) else float(value) for value in series.to_numpy(dtype=np.float64)])
+        else:
+            columns.append([None if pd.isna(value) else value for value in series.tolist()])
+    return list(zip(*columns, strict=True))
 
 
 def naive_in_zone(moment: datetime, zone: str | None) -> datetime:
@@ -142,8 +166,9 @@ def naive_in_zone(moment: datetime, zone: str | None) -> datetime:
     return moment.astimezone(ZoneInfo(zone)).replace(tzinfo=None) if zone is not None else moment.replace(tzinfo=None)
 
 
-def slices(frame: pl.DataFrame) -> Iterator[pl.DataFrame]:
-    yield from frame.iter_slices(WRITE_ROWS)
+def slices(frame: pd.DataFrame) -> Iterator[pd.DataFrame]:
+    for start in range(0, len(frame), WRITE_ROWS):
+        yield frame.iloc[start : start + WRITE_ROWS]
 
 
 def check_count(what: str, expected: int, counted: int) -> None:

@@ -14,13 +14,16 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 
 import mssql_python
-import polars as pl
+import pandas as pd
+import pyarrow as pa
 
-from etl_framework.databases.base import LEDGER_COLUMNS, Counts, LedgerEntry, TooManyRowsError, binds_named, check_count, for_writing, ledger_values, naive_in_zone, slices
+from etl_framework.databases.base import LEDGER_COLUMNS, Counts, LedgerEntry, TooManyRowsError, binds_named, check_count, for_writing, ledger_values, naive_in_zone, rows_for_driver, slices
 from etl_framework.destination import DestColumn, TableSpec
+from etl_framework.errors import Unavailable
 from etl_framework.interval import Interval
 from etl_framework.logs import ms_since
 from etl_framework.outputs import Changes, Delete, Target
+from etl_framework.rows import from_arrow_table
 from etl_framework.settings import MssqlSettings
 
 log = logging.getLogger(__name__)
@@ -35,9 +38,9 @@ def connect_to(connection_string: str, timeout_s: int, *, autocommit: bool) -> m
     """A connection with a deadline on its login, and one on every statement."""
     try:
         connection = mssql_python.connect(connection_string, timeout=min(LOGIN_TIMEOUT_S, timeout_s), autocommit=autocommit)
-    except mssql_python.Error as error:
-        error.add_note(f"while connecting to SQL Server {target_of(connection_string)}")
-        raise
+    except (mssql_python.Error, TimeoutError, OSError) as error:
+        msg = f"could not connect to SQL Server {target_of(connection_string)}: {error}"
+        raise Unavailable(msg) from error
     connection.timeout = timeout_s
     return connection
 
@@ -96,7 +99,7 @@ class MssqlReader:
     connection: mssql_python.Connection
     max_rows: int
 
-    def fetch(self, sql: str, interval: Interval | None, *, what: str) -> pl.DataFrame:
+    def fetch(self, sql: str, interval: Interval | None, *, what: str) -> pd.DataFrame:
         binds = binds_named(sql, _BIND, interval, what=what)
         with closing(self.connection.cursor()) as cursor:
             if binds:
@@ -104,15 +107,16 @@ class MssqlReader:
             else:
                 cursor.execute(sql)
             reader = cursor.arrow_reader(batch_size=10_000)
-            frames: list[pl.DataFrame] = []
+            batches: list[pa.RecordBatch] = []
             rows = 0
             for batch in reader:
                 rows += batch.num_rows
                 if rows > self.max_rows:
                     reader.close()
                     raise TooManyRowsError(what, self.max_rows)
-                frames.append(_frame(batch))
-            return pl.concat(frames) if frames else _frame(reader.schema.empty_table())
+                batches.append(batch)
+            table = pa.Table.from_batches(batches, schema=reader.schema) if batches else reader.schema.empty_table()
+            return from_arrow_table(table)
 
     def describe(self, table: str) -> TableSpec | None:
         with closing(self.connection.cursor()) as cursor:
@@ -149,14 +153,6 @@ def _column(row: Sequence[object]) -> DestColumn:
     )
 
 
-def _frame(arrow: object) -> pl.DataFrame:
-    frame = pl.from_arrow(arrow)  # the driver's Arrow objects are untyped; from_arrow checks them
-    if not isinstance(frame, pl.DataFrame):
-        msg = "the driver returned a column, not a table"
-        raise TypeError(msg)
-    return frame
-
-
 @dataclass
 class MssqlWriter(MssqlReader):
     ledger: str
@@ -183,13 +179,13 @@ class MssqlWriter(MssqlReader):
         deleted = upserted = inserted_new = inserted = 0
         if changes.delete is not None:
             deleted = self._delete(target, changes.delete)
-        if changes.upsert is not None and changes.upsert.height:
+        if changes.upsert is not None and len(changes.upsert):
             upserted = self._upsert(target, for_writing(target, changes.upsert))
-        if changes.insert_new is not None and changes.insert_new.height:
+        if changes.insert_new is not None and len(changes.insert_new):
             inserted_new = self._insert_new(target, for_writing(target, changes.insert_new))
-        if changes.insert is not None and changes.insert.height:
+        if changes.insert is not None and len(changes.insert):
             inserted = self._insert(target.table, for_writing(target, changes.insert))
-            check_count(f"the insert into {target.table}", changes.insert.height, inserted)
+            check_count(f"the insert into {target.table}", len(changes.insert), inserted)
         return Counts(deleted, upserted, inserted_new, inserted)
 
     def _execute(self, statement: str, binds: tuple[object, ...] = ()) -> int:
@@ -200,19 +196,21 @@ class MssqlWriter(MssqlReader):
                 cursor.execute(statement)
             return max(cursor.rowcount, 0)
 
-    def _insert(self, table: str, frame: pl.DataFrame) -> int:
-        statement = f"INSERT INTO {table} ({', '.join(frame.columns)}) VALUES ({', '.join('?' * frame.width)})"
+    def _insert(self, table: str, frame: pd.DataFrame) -> int:
+        cols = [str(col) for col in frame.columns]
+        statement = f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})"
         written = 0
         with closing(self.connection.cursor()) as cursor:
             for part in slices(frame):
-                cursor.executemany(statement, part.rows())
+                cursor.executemany(statement, rows_for_driver(part))
                 written += max(cursor.rowcount, 0)
         return written
 
-    def _stage(self, name: str, table: str, frame: pl.DataFrame) -> None:
-        self._execute(f"SELECT TOP 0 {', '.join(frame.columns)} INTO {name} FROM {table}")
+    def _stage(self, name: str, table: str, frame: pd.DataFrame) -> None:
+        cols = [str(col) for col in frame.columns]
+        self._execute(f"SELECT TOP 0 {', '.join(cols)} INTO {name} FROM {table}")
         staged = self._insert(name, frame)
-        check_count(f"staging for {table}", frame.height, staged)
+        check_count(f"staging for {table}", len(frame), staged)
 
     def _delete(self, target: Target, delete: Delete) -> int:
         conditions: list[str] = []
@@ -231,21 +229,23 @@ class MssqlWriter(MssqlReader):
             self._execute(f"DROP TABLE {_MATCH}")
         return deleted
 
-    def _upsert(self, target: Target, frame: pl.DataFrame) -> int:
+    def _upsert(self, target: Target, frame: pd.DataFrame) -> int:
         key = target.key or ()
+        cols = [str(col) for col in frame.columns]
         self._stage(_STAGE, target.table, frame)
         on = " AND ".join(f"t.{name} = s.{name}" for name in key)
         updated = 0
-        if values := [name for name in frame.columns if name not in key]:
+        if values := [name for name in cols if name not in key]:
             updated = self._execute(f"UPDATE t SET {', '.join(f't.{name} = s.{name}' for name in values)} FROM {target.table} AS t INNER JOIN {_STAGE} AS s ON {on}")
-        inserted = self._insert_missing(target.table, frame.columns, on)
+        inserted = self._insert_missing(target.table, cols, on)
         self._execute(f"DROP TABLE {_STAGE}")
-        check_count(f"the upsert into {target.table}", frame.height, updated + inserted)
+        check_count(f"the upsert into {target.table}", len(frame), updated + inserted)
         return updated + inserted
 
-    def _insert_new(self, target: Target, frame: pl.DataFrame) -> int:
+    def _insert_new(self, target: Target, frame: pd.DataFrame) -> int:
+        cols = [str(col) for col in frame.columns]
         self._stage(_STAGE, target.table, frame)
-        inserted = self._insert_missing(target.table, frame.columns, " AND ".join(f"t.{name} = s.{name}" for name in target.key or ()))
+        inserted = self._insert_missing(target.table, cols, " AND ".join(f"t.{name} = s.{name}" for name in target.key or ()))
         self._execute(f"DROP TABLE {_STAGE}")
         return inserted
 

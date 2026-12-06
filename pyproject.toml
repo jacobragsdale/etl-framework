@@ -8,9 +8,12 @@ license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
     "grimp>=3.19",
+    "httpx>=0.28.1",
     "mssql-python>=1.17.0",
+    "numpy>=2.5.4",
+    "openpyxl>=3.1.5",
     "oracledb>=26.1.0",
-    "polars>=2.1.0",
+    "pandas>=3.0.6",
     "pyarrow>=26.0.1",
     "pydantic>=2.14.3",
     "pydantic-settings>=2.16.2",
@@ -31,6 +34,7 @@ module-name = "etl_framework"
 [dependency-groups]
 dev = [
     "import-linter>=2.16",
+    "pandas-stubs>=3.0.5.260914",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
@@ -133,14 +137,16 @@ exclude_type_checking_imports = true
 name = "Job code and the checks it runs through do no I/O: the run loop loads, saves and publishes"
 type = "forbidden"
 source_modules = [
-    "etl_framework.rows", "etl_framework.params", "etl_framework.inputs", "etl_framework.outputs", "etl_framework.interval",
-    "etl_framework.changes", "etl_framework.destination", "etl_framework.diff", "etl_framework.ddl", "etl_framework.job",
-    "etl_framework.example.job", "etl_framework.example.rows",
+    "etl_framework._arrow", "etl_framework.rows", "etl_framework.params", "etl_framework.inputs", "etl_framework.outputs",
+    "etl_framework.interval", "etl_framework.errors", "etl_framework.meta", "etl_framework.changes", "etl_framework.destination",
+    "etl_framework.diff", "etl_framework.ddl", "etl_framework.job", "etl_framework.example.job", "etl_framework.example.rows",
 ]
 forbidden_modules = [
-    "etl_framework.loader", "etl_framework.publish", "etl_framework.runs", "etl_framework.snapshots", "etl_framework.storage",
-    "etl_framework.settings", "etl_framework.api", "etl_framework.cli", "etl_framework.new", "etl_framework.sync",
-    "etl_framework.testing", "mssql_python", "oracledb",
+    "etl_framework.alerts", "etl_framework.environments", "etl_framework.loader", "etl_framework.manifest",
+    "etl_framework.publish", "etl_framework.runs", "etl_framework.sinks", "etl_framework.snapshots",
+    "etl_framework.sources", "etl_framework.storage", "etl_framework.settings", "etl_framework.api",
+    "etl_framework.cli", "etl_framework.new", "etl_framework.sync", "etl_framework.testing",
+    "mssql_python", "oracledb", "httpx",
 ]
 ignore_imports = [
     "etl_framework -> etl_framework.api",  # `etl.run` and `etl.replay` load on first use, which job code never makes

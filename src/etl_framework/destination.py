@@ -11,8 +11,10 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
-import polars as pl
+import pandas as pd
+import pyarrow as pa
 
+from etl_framework import _arrow
 from etl_framework.outputs import Changes, Target
 from etl_framework.rows import Column, Kind
 
@@ -110,41 +112,49 @@ def _type_problem(dialect: Dialect, column: Column, found: DestColumn) -> str | 
 def check_values(target: Target, spec: TableSpec, changes: Changes) -> list[str]:
     """Why the values the run writes do not fit the table."""
     reasons: list[str] = []
-    frames = {name: frame for name, frame in changes.frames().items() if frame.height}
+    frames = {name: frame for name, frame in changes.frames().items() if len(frame)}
     for operation, frame in frames.items():
         for name in frame.columns:
-            found = spec.columns.get(name)
+            col_name = str(name)
+            found = spec.columns.get(col_name)
             if found is None:
                 continue
-            series = frame.get_column(name)
-            reasons.extend(f"{operation}: {name}: {problem}" for problem in _value_problems(target.row.column(name), found, series))
+            series = frame[col_name]
+            reasons.extend(f"{operation}: {col_name}: {problem}" for problem in _value_problems(target.row.column(col_name), found, series))
     return reasons
 
 
-def _value_problems(column: Column, found: DestColumn, series: pl.Series) -> list[str]:
+def _value_problems(column: Column, found: DestColumn, series: pd.Series) -> list[str]:
     problems: list[str] = []
-    values = series.drop_nulls()
-    if not found.nullable and (nulls := series.null_count()):
+    nulls = int(series.isna().sum())
+    if not found.nullable and nulls:
         problems.append(f"{nulls} nulls, and {found.type} column {found.name} is NOT NULL")
-    if not values.len():
+    values = series.dropna()
+    if not len(values):
         return problems
     match column.kind:
         case "str" if found.length is not None:
-            longest = _number(values.str.len_chars().max())
+            arr = pa.array(values.array, type=pa.string())
+            longest = _number(_arrow.max_scalar(_arrow.utf8_length(arr)))
             if longest > found.length:
                 problems.append(f"values up to {longest} characters, and the column holds {found.length}")
         case "int":
+            arr = pa.array(values.array, type=pa.int64())
+            minimum, maximum = _arrow.min_scalar(arr), _arrow.max_scalar(arr)
             low, high = _INTEGER_RANGES.get(found.type, (-(10 ** (found.precision or 38)) + 1, 10 ** (found.precision or 38) - 1))
-            if _number(values.min()) < low or _number(values.max()) > high:
-                problems.append(f"values from {values.min()} to {values.max()}, beyond {found.type}'s {low} to {high}")
+            if _number(minimum) < low or _number(maximum) > high:
+                problems.append(f"values from {minimum} to {maximum}, beyond {found.type}'s {low} to {high}")
         case "decimal" if found.precision is not None:
+            arr = pa.array(values.array, type=column.arrow_type)
+            max_abs = _arrow.max_scalar(_arrow.abs_array(arr))
             limit = 10 ** (found.precision - (found.scale or 0))
-            if _number(values.abs().max()) >= limit:
-                problems.append(f"values up to {values.abs().max()}, and {found.type}({found.precision},{found.scale}) holds less than {limit}")
+            if _number(max_abs) >= limit:
+                problems.append(f"values up to {max_abs}, and {found.type}({found.precision},{found.scale}) holds less than {limit}")
         case "datetime" if found.type in _SECONDS_ONLY:
-            if (values.dt.microsecond() != 0).any():
+            arr = pa.array(values.array, type=pa.timestamp("us", tz="UTC"))
+            if _arrow.any_true(_arrow.not_equal(_arrow.floor_second(arr), arr)):
                 problems.append(f"fractions of a second, which {found.type} does not keep")
-            if found.type == "SMALLDATETIME" and (values.dt.second() != 0).any():
+            if found.type == "SMALLDATETIME" and _arrow.any_true(_arrow.not_equal(_arrow.second(arr), 0)):
                 problems.append("seconds, which SMALLDATETIME does not keep")
         case _:
             pass
@@ -152,7 +162,7 @@ def _value_problems(column: Column, found: DestColumn, series: pl.Series) -> lis
 
 
 def _number(value: object) -> Decimal:
-    """A frame's min or max, which polars types as any scalar, as an exact number."""
+    """A frame's min or max scalar as an exact number."""
     match value:
         case bool():
             msg = f"{value!r} is not a number"

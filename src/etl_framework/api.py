@@ -24,6 +24,7 @@ from dotenv import dotenv_values
 
 from etl_framework import job as jobs
 from etl_framework import logs, runs, snapshots
+from etl_framework import manifest as manifest_mod
 from etl_framework.diff import OperationDiff
 from etl_framework.interval import Interval
 from etl_framework.params import Model
@@ -76,6 +77,13 @@ def replay(job: ModuleType, run_id: str, *, params: str | Path | None = None, en
     for entry in diffs:
         log.info("differs", extra=vars(entry))
     return result, diffs
+
+
+def export_manifest(
+    job_refs: list[str] | tuple[str, ...] | None = None, *, environments: str | None = None, environment: str | None = None, image: str | None = None, output: str | Path | None = None
+) -> dict[str, object]:
+    """Build (and optionally write) a deterministic `jobs-manifest.json` for Airflow 3 and Kustomize."""
+    return manifest_mod.export_manifest(job_refs, environments_path=environments, environment=environment, image=image, output=Path(output) if output is not None else None)
 
 
 class Fixture(Model):

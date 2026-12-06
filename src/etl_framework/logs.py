@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, override
 
-import polars as pl
+import pandas as pd
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -178,10 +178,10 @@ def _extras(record: logging.LogRecord) -> dict[str, object]:
 
 def _fallback(value: object) -> object:
     match value:
-        case pl.DataFrame():
-            return {"rows": value.height, "columns": value.columns}
-        case pl.Series():
-            return value.to_list()
+        case pd.DataFrame():
+            return {"rows": len(value), "columns": [str(col) for col in value.columns]}
+        case pd.Series():
+            return value.tolist()
         case _:
             return str(value)
 

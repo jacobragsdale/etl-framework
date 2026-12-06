@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from builders import Price, prices
 from integration.scratch import Scratch, configured, mssql
+from pandas.testing import assert_frame_equal
 
 import etl_framework as etl
 from etl_framework import ddl, runs
@@ -73,10 +74,10 @@ def test_a_query_reads_the_intervals_rows_as_the_row_declares_them(source: Scrat
     )
     result = load(source, tmp_path)
     assert result.record.status == "checked", result.record
-    frame = result.inputs["prices"].sort("security_id")
+    frame = result.inputs["prices"].sort_values("security_id").reset_index(drop=True)
     expected = prices({"security_id": "S1", "price": Decimal("100.1234"), "note": "é note", "booked_at": datetime(2026, 11, 5, 9, 30)}, {"security_id": "S2", "price": Decimal("0.5")})
-    assert frame.equals(expected)
-    assert frame.get_column("booked_at").to_list()[0] == datetime(2026, 11, 5, 14, 30, tzinfo=UTC)
+    assert_frame_equal(frame, expected)
+    assert frame["booked_at"].iloc[0].to_pydatetime() == datetime(2026, 11, 5, 14, 30, tzinfo=UTC)
 
 
 def test_a_query_that_returns_more_than_its_cap_fails_the_run(source: Scratch, tmp_path: Path) -> None:
@@ -95,7 +96,7 @@ def test_the_example_job_publishes_to_sql_server_and_reruns_to_the_same_tables(t
     for name, target in {"dbo.trades": Target(example_rows.Trade, "source", "dbo.trades", etl.Append()), "dbo.accounts": Target(example_rows.Account, "source", "dbo.accounts", etl.Append())}.items():
         scratch.execute(ddl.create_table(target, "mssql"))
         del name
-    for table in job.outputs.declared().values():
+    for table in job.outputs.tables().values():
         scratch.execute(ddl.create_table(table.target, "mssql"))
     fixture = Path(example.__file__).parent / "tests" / "fixture"
     connection = scratch.connect()

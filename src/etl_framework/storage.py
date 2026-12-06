@@ -9,9 +9,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-import polars as pl
+import pandas as pd
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
+
+from etl_framework.rows import from_arrow_table, to_arrow_table
 
 
 @dataclass(frozen=True)
@@ -62,17 +64,13 @@ class Root:
         with _replacing(self) as temporary, self.fs.open_output_stream(temporary.path) as stream:
             stream.write(data)
 
-    def read_frame(self) -> pl.DataFrame:
-        """A Parquet file, with the types it was written with: decimals keep their precision, datetimes their zone."""
-        frame = pl.from_arrow(pq.read_table(self.path, filesystem=self.fs))
-        if not isinstance(frame, pl.DataFrame):
-            msg = f"{self.location} holds a column, not a table"
-            raise TypeError(msg)
-        return frame
+    def read_frame(self) -> pd.DataFrame:
+        """A Parquet file as an ADR 0001 pandas DataFrame: decimals keep their precision, datetimes their zone."""
+        return from_arrow_table(pq.read_table(self.path, filesystem=self.fs))
 
-    def write_frame(self, frame: pl.DataFrame) -> None:
+    def write_frame(self, frame: pd.DataFrame) -> None:
         with _replacing(self) as temporary:
-            pq.write_table(frame.to_arrow(), temporary.path, filesystem=self.fs)
+            pq.write_table(to_arrow_table(frame), temporary.path, filesystem=self.fs)
 
     def make_dir(self) -> None:
         self.fs.create_dir(self.path, recursive=True)

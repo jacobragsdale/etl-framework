@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from builders import DAY, Price, make_job, prices
 
@@ -16,8 +17,8 @@ def no_databases(name: str) -> Database:
 def test_a_csv_reads_as_text_its_row_converts_and_an_empty_field_is_null(tmp_path: Path) -> None:
     (tmp_path / "prices.csv").write_text("day,security_id,price,note,booked_at\n2026-11-05,S1,100.5,,\n", encoding="utf-8")
     frames, records = load(make_job(write=etl.Append()).inputs.declared(), DAY, open_database=no_databases, data=tmp_path)
-    assert frames["prices"].row(0, named=True)["note"] is None
-    assert frames["prices"].schema == prices({}).schema
+    assert pd.isna(frames["prices"].iloc[0]["note"])
+    assert dict(frames["prices"].dtypes) == dict(prices({}).dtypes)
     assert records["prices"].source == f"data: {tmp_path / 'prices.csv'}"
 
 

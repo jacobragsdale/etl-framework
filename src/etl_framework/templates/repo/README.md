@@ -22,9 +22,11 @@ uv run python jobs/{job}/main.py   # run a job, from your IDE or here; it never 
 | Write another table | a `Table` in `Outputs`, naming its write mode | `etl docs reference` |
 | Change what the job computes | `transform` in `jobs/JOB/job.py`, and its tests | `etl docs reference` |
 | Add a reason not to write | `check` in `jobs/JOB/job.py` | `etl docs reference` |
+| Update owner, SLA, Assets, or runbook | `Meta` in `jobs/JOB/job.py`, then run `uv run etl manifest` | `etl docs reference` |
 | Add a job | `uv run etl new job NAME` | `etl docs reference` |
 
 ## Production
 
-The image runs `etl run JOB --params jobs/JOB/params/default.json --interval START..END --publish`. Build it with the
+The image runs `etl run JOB --params jobs/JOB/params/default.json --interval START..END --publish`. Export the
+Airflow 3 and Kustomize manifest with `uv run etl manifest --output jobs-manifest.json`. Build the image with the
 commit, which every run records: `docker build --build-arg GIT_SHA=$(git rev-parse HEAD) .`

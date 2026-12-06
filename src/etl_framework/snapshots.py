@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-import polars as pl
+import pandas as pd
 from pydantic import Field
 
 from etl_framework.interval import Interval
@@ -49,6 +49,7 @@ class OutputRecord(Model):
     database: str
     table: str
     write: str
+    sink_kind: Literal["table", "file", "http"] = "table"
     delete: DeleteRecord | None = None
     rows: dict[str, int] = Field(default_factory=dict)
     """Rows by operation: upsert, insert_new, insert, delete_matching."""
@@ -87,6 +88,16 @@ class RunRecord(Model):
     """Every reason the run may not write, from the destinations, the outputs and the job's own check."""
     error: str | None = None
     publishes: dict[str, PublishRecord] = Field(default_factory=dict)
+    owner: str | None = None
+    """The job's owner label from `Meta.owner`, when declared."""
+    tier: Literal["critical", "standard", "best_effort"] | None = None
+    """The job's operational tier from `Meta.tier`, when declared."""
+    meta: dict[str, object] | None = None
+    """Summary of `Meta` at run time (defaults to None so older snapshots still load)."""
+    exit_code: int | None = None
+    """Structured scheduler exit code (0=ok, 1=error, 2=not_ready, 3=unavailable, 4=invalid_data/check_failed)."""
+    failure_kind: str | None = None
+    """Structured failure classification (`not_ready`, `unavailable`, `invalid_data`, `check_failed`, `error`, or None)."""
 
     def parsed_interval(self) -> Interval | None:
         return Interval.parse(self.interval) if self.interval is not None else None
@@ -108,7 +119,7 @@ class Snapshot:
     def params_json(self) -> str:
         return (self.root / "params.json").read_bytes().decode()
 
-    def inputs(self) -> dict[str, pl.DataFrame]:
+    def inputs(self) -> dict[str, pd.DataFrame]:
         return {child.name.removesuffix(".parquet"): child.read_frame() for child in (self.root / "inputs").children() if child.name.endswith(".parquet")}
 
     def changes(self) -> dict[str, Changes]:
@@ -118,7 +129,7 @@ class Snapshot:
     def _changes(self, name: str, output: OutputRecord) -> Changes:
         folder = self.root / "outputs" / name
 
-        def frame(operation: str) -> pl.DataFrame | None:
+        def frame(operation: str) -> pd.DataFrame | None:
             return (folder / f"{operation}.parquet").read_frame() if operation in output.rows else None
 
         delete = None
@@ -131,7 +142,7 @@ class Snapshot:
         (self.root / "run.json").write_bytes(record.model_dump_json(indent=2).encode())
 
 
-def write(root: Root, record: RunRecord, params_json: str, inputs: dict[str, pl.DataFrame], changes: dict[str, Changes]) -> Snapshot:
+def write(root: Root, record: RunRecord, params_json: str, inputs: dict[str, pd.DataFrame], changes: dict[str, Changes]) -> Snapshot:
     """Write a run's snapshot whole, and return it."""
     final = root / record.job / record.run_id
     staging = root / record.job / f".{record.run_id}.tmp"
@@ -152,9 +163,9 @@ def write(root: Root, record: RunRecord, params_json: str, inputs: dict[str, pl.
     return Snapshot(final)
 
 
-def output_record(database: str, table: str, write_mode: str, changes: Changes | None) -> OutputRecord:
+def output_record(database: str, table: str, write_mode: str, changes: Changes | None, *, sink_kind: Literal["table", "file", "http"] = "table") -> OutputRecord:
     if changes is None:
-        return OutputRecord(database=database, table=table, write=write_mode)
+        return OutputRecord(database=database, table=table, write=write_mode, sink_kind=sink_kind)
     delete = None
     if changes.delete is not None:
         within = changes.delete.within
@@ -164,7 +175,7 @@ def output_record(database: str, table: str, write_mode: str, changes: Changes |
             end=within.end if within is not None else None,
             matching=changes.delete.matching is not None,
         )
-    return OutputRecord(database=database, table=table, write=write_mode, delete=delete, rows={name: frame.height for name, frame in changes.frames().items()})
+    return OutputRecord(database=database, table=table, write=write_mode, sink_kind=sink_kind, delete=delete, rows={name: len(frame) for name, frame in changes.frames().items()})
 
 
 def find(root: Root, run_id: str, job: str | None = None) -> Snapshot:

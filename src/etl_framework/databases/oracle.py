@@ -13,16 +13,20 @@ from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, wait
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 
 import oracledb
-import polars as pl
+import pandas as pd
+import pyarrow as pa
 
-from etl_framework.databases.base import LEDGER_COLUMNS, Counts, LedgerEntry, TooManyRowsError, binds_named, check_count, for_writing, ledger_values, naive_in_zone, slices
+from etl_framework.databases.base import LEDGER_COLUMNS, Counts, LedgerEntry, TooManyRowsError, binds_named, check_count, for_writing, ledger_values, naive_in_zone, rows_for_driver, slices
 from etl_framework.destination import DestColumn, TableSpec
+from etl_framework.errors import Unavailable
 from etl_framework.interval import Interval
 from etl_framework.logs import ms_since
 from etl_framework.outputs import Changes, Delete, Target
+from etl_framework.rows import from_arrow_table
 from etl_framework.settings import OracleSettings
 
 log = logging.getLogger(__name__)
@@ -42,8 +46,12 @@ def connect(settings: OracleSettings, *, user: str, password: str) -> oracledb.C
     threading.Thread(target=_resolve, args=(connected, login), daemon=True).start()
     if not wait([connected], timeout=(deadline := min(CONNECT_TIMEOUT_S, settings.timeout_s))).done:
         msg = f"Oracle at {settings.dsn} accepted a connection but did not log in within {deadline}s: the listener or the database is hung"
-        raise TimeoutError(msg)
-    connection = connected.result()
+        raise Unavailable(msg)
+    try:
+        connection = connected.result()
+    except (oracledb.Error, TimeoutError, OSError) as error:
+        msg = f"could not connect to Oracle at {settings.dsn}: {error}"
+        raise Unavailable(msg) from error
     connection.call_timeout = settings.timeout_s * 1000
     return connection
 
@@ -99,17 +107,17 @@ class OracleReader:
     connection: oracledb.Connection
     max_rows: int
 
-    def fetch(self, sql: str, interval: Interval | None, *, what: str) -> pl.DataFrame:
+    def fetch(self, sql: str, interval: Interval | None, *, what: str) -> pd.DataFrame:
         binds = binds_named(sql, _BIND, interval, what=what)
-        frames: list[pl.DataFrame] = []
+        tables: list[pa.Table] = []
         rows = 0
         try:
             for batch in self.connection.fetch_df_batches(sql, binds or None, size=10_000, fetch_decimals=True):
-                frame = pl.DataFrame(batch)
-                rows += frame.height
+                table = pa.table(batch)
+                rows += table.num_rows
                 if rows > self.max_rows:
                     raise TooManyRowsError(what, self.max_rows)
-                frames.append(frame)
+                tables.append(table)
         except oracledb.DatabaseError as error:
             if "ORA-01466" in str(error):
                 error.add_note(
@@ -117,7 +125,8 @@ class OracleReader:
                     " run again, or set the database's ISOLATION=read_committed"
                 )
             raise
-        return pl.concat(frames) if len(frames) > 1 else frames[0]
+        combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+        return from_arrow_table(combined)
 
     def describe(self, table: str) -> TableSpec | None:
         owner, _, name = table.upper().rpartition(".")
@@ -177,22 +186,23 @@ class OracleWriter(OracleReader):
         deleted = upserted = inserted_new = inserted = 0
         if changes.delete is not None:
             deleted = self._delete(target, changes.delete, spec)
-        if changes.upsert is not None and changes.upsert.height:
+        if changes.upsert is not None and len(changes.upsert):
             upserted = self._merge(target, _bound(target, changes.upsert, spec), update=True)
-            check_count(f"the upsert into {target.table}", changes.upsert.height, upserted)
-        if changes.insert_new is not None and changes.insert_new.height:
+            check_count(f"the upsert into {target.table}", len(changes.upsert), upserted)
+        if changes.insert_new is not None and len(changes.insert_new):
             inserted_new = self._merge(target, _bound(target, changes.insert_new, spec), update=False)
-        if changes.insert is not None and changes.insert.height:
+        if changes.insert is not None and len(changes.insert):
             frame = _bound(target, changes.insert, spec)
-            inserted = self._many(f"INSERT INTO {target.table} ({', '.join(frame.columns)}) VALUES ({_positions(frame.width)})", frame)
-            check_count(f"the insert into {target.table}", changes.insert.height, inserted)
+            cols = [str(col) for col in frame.columns]
+            inserted = self._many(f"INSERT INTO {target.table} ({', '.join(cols)}) VALUES ({_positions(len(cols))})", frame)
+            check_count(f"the insert into {target.table}", len(changes.insert), inserted)
         return Counts(deleted, upserted, inserted_new, inserted)
 
-    def _many(self, statement: str, frame: pl.DataFrame) -> int:
+    def _many(self, statement: str, frame: pd.DataFrame) -> int:
         written = 0
         with closing(self.connection.cursor()) as cursor:
             for part in slices(frame):
-                cursor.executemany(statement, part)
+                cursor.executemany(statement, rows_for_driver(part))
                 written += cursor.rowcount
         return written
 
@@ -203,7 +213,7 @@ class OracleWriter(OracleReader):
 
     def _delete(self, target: Target, delete: Delete, spec: TableSpec) -> int:
         conditions: list[str] = []
-        within: list[object] = []
+        within: list[datetime] = []
         position = len(delete.matching.columns) if delete.matching is not None else 0
         if delete.within is not None:
             zone = target.row.column(delete.within.column).zone
@@ -212,20 +222,21 @@ class OracleWriter(OracleReader):
         if delete.matching is None:
             where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
             return self._execute(f"DELETE FROM {target.table}{where}", within)
-        matching = _bound(target, delete.matching.unique(), spec)
+        matching = _bound(target, delete.matching.drop_duplicates().reset_index(drop=True), spec)
         matches = [f"{name} = :{index}" for index, name in enumerate(matching.columns, 1)]
         if within:
-            matching = matching.with_columns(pl.lit(within[0]).alias("#start"), pl.lit(within[1]).alias("#end"))
+            matching = matching.assign(**{"#start": within[0], "#end": within[1]})
         return self._many(f"DELETE FROM {target.table} WHERE {' AND '.join(matches + conditions)}", matching)
 
-    def _merge(self, target: Target, frame: pl.DataFrame, *, update: bool) -> int:
+    def _merge(self, target: Target, frame: pd.DataFrame, *, update: bool) -> int:
         key = target.key or ()
-        source = ", ".join(f":{index} AS {name}" for index, name in enumerate(frame.columns, 1))
+        cols = [str(col) for col in frame.columns]
+        source = ", ".join(f":{index} AS {name}" for index, name in enumerate(cols, 1))
         on = " AND ".join(f"t.{name} = s.{name}" for name in key)
         statement = f"MERGE INTO {target.table} t USING (SELECT {source} FROM dual) s ON ({on})"
-        if update and (values := [name for name in frame.columns if name not in key]):
+        if update and (values := [name for name in cols if name not in key]):
             statement += f" WHEN MATCHED THEN UPDATE SET {', '.join(f't.{name} = s.{name}' for name in values)}"
-        statement += f" WHEN NOT MATCHED THEN INSERT ({', '.join(frame.columns)}) VALUES ({', '.join(f's.{name}' for name in frame.columns)})"
+        statement += f" WHEN NOT MATCHED THEN INSERT ({', '.join(cols)}) VALUES ({', '.join(f's.{name}' for name in cols)})"
         return self._many(statement, frame)
 
     def record(self, entry: LedgerEntry) -> None:
@@ -237,11 +248,15 @@ class OracleWriter(OracleReader):
         self.committed = True
 
 
-def _bound(target: Target, frame: pl.DataFrame, spec: TableSpec) -> pl.DataFrame:
+def _bound(target: Target, frame: pd.DataFrame, spec: TableSpec) -> pd.DataFrame:
     """A frame as Oracle binds it: datetimes naive in their zone, and booleans as 0 and 1 where the column is a NUMBER."""
     frame = for_writing(target, frame)
-    numbers = [name for name in frame.columns if target.row.column(name).kind == "bool" and (found := spec.columns.get(name)) is not None and found.type == "NUMBER"]
-    return frame.with_columns(pl.col(numbers).cast(pl.Int8)) if numbers else frame
+    updates: dict[str, pd.Series] = {}
+    for col in frame.columns:
+        name = str(col)
+        if target.row.column(name).kind == "bool" and (found := spec.columns.get(name)) is not None and found.type == "NUMBER":
+            updates[name] = frame[name].astype(pd.ArrowDtype(pa.int8()))
+    return frame.assign(**updates) if updates else frame
 
 
 def _positions(count: int) -> str:

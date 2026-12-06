@@ -7,10 +7,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 
-import polars as pl
+import pandas as pd
 import pytest
 from builders import Price, prices
 from integration.scratch import Scratch, run
+from pandas.testing import assert_frame_equal
 
 import etl_framework as etl
 from etl_framework import ddl, runs, snapshots
@@ -131,7 +132,7 @@ def test_a_datetime_is_stored_naive_in_its_columns_zone(scratch: Scratch, tmp_pa
     create(scratch, table)
     run(price_job(table, etl.Upsert()), {"warehouse": scratch}, prices({"booked_at": datetime(2026, 11, 5, 9, 30)}), tmp_path)
     assert scratch.rows(f"SELECT booked_at FROM {table}") == [(datetime(2026, 11, 5, 9, 30),)]
-    assert prices({"booked_at": datetime(2026, 11, 5, 9, 30)}).get_column("booked_at").to_list() == [datetime(2026, 11, 5, 14, 30, tzinfo=UTC)]
+    assert [ts.to_pydatetime() for ts in prices({"booked_at": datetime(2026, 11, 5, 9, 30)})["booked_at"].tolist()] == [datetime(2026, 11, 5, 14, 30, tzinfo=UTC)]
 
 
 def test_a_run_that_committed_to_one_database_resumes_on_the_other(both: tuple[Scratch, Scratch], tmp_path: Path) -> None:
@@ -175,4 +176,4 @@ def test_the_ledger_records_each_publish_with_what_the_database_counted(scratch:
 
 
 def test_frames_shared_by_both_dialects_round_trip_exactly() -> None:
-    assert pl.DataFrame(TODAY).equals(TODAY)
+    assert_frame_equal(pd.DataFrame(TODAY), TODAY)

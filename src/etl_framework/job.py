@@ -12,6 +12,7 @@ from pathlib import Path
 from types import ModuleType
 
 from etl_framework.inputs import Inputs
+from etl_framework.meta import Meta
 from etl_framework.outputs import Outputs
 from etl_framework.params import Params
 
@@ -33,6 +34,8 @@ class Job:
     check: Callable[..., object] | None
     directory: Path
     """The folder of the job's module, which its params and fixture paths are relative to."""
+    meta: Meta | None = None
+    """Operational metadata (`owner`, `tier`, `sla`, `runbook`, Assets, schedule, retry safety)."""
 
     def run_transform(self, inputs: Inputs, params: Params) -> Outputs:
         outputs = self.transform(inputs, params)
@@ -101,6 +104,12 @@ def read(module: ModuleType) -> Job:
     if module.__file__ is None:
         msg = f"{where} is not a file"
         raise JobError(msg)
+    raw_meta = getattr(module, "Meta", None)
+    if raw_meta is None:
+        raw_meta = getattr(module, "meta", None)
+    if raw_meta is not None and not isinstance(raw_meta, Meta):
+        msg = f"{where}'s Meta must be an etl.Meta(...) instance, not a {type(raw_meta).__name__}"
+        raise JobError(msg)
     return Job(
         name=names.get(where, where),
         module=where,
@@ -110,4 +119,5 @@ def read(module: ModuleType) -> Job:
         transform=transform,
         check=check,
         directory=Path(module.__file__).resolve().parent,
+        meta=raw_meta,
     )

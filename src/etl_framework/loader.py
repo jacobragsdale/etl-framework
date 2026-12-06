@@ -14,27 +14,37 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import polars as pl
+import pandas as pd
 
 from etl_framework.databases import Database
-from etl_framework.inputs import Dataset, File, Query
+from etl_framework.errors import NotReady
+from etl_framework.inputs import Dataset, File, Http, Query
 from etl_framework.interval import Interval
 from etl_framework.logs import ms_since
 from etl_framework.rows import conform
 from etl_framework.snapshots import InputRecord
+from etl_framework.sources.http import HttpSourceProtocol
 from etl_framework.storage import Root
 
 log = logging.getLogger(__name__)
 
 
-class EmptyInputError(ValueError):
+class EmptyInputError(NotReady):
     pass
 
 
-def load(datasets: Mapping[str, Dataset], interval: Interval | None, *, open_database: Callable[[str], Database], data: Path | None) -> tuple[dict[str, pl.DataFrame], dict[str, InputRecord]]:
+def load(  # noqa: PLR0913 -- optional source factories for HTTP and file roots
+    datasets: Mapping[str, Dataset],
+    interval: Interval | None,
+    *,
+    open_database: Callable[[str], Database],
+    data: Path | None,
+    open_http: Callable[[str], HttpSourceProtocol] | None = None,
+    file_root: Callable[[str], str] | None = None,
+) -> tuple[dict[str, pd.DataFrame], dict[str, InputRecord]]:
     """Every dataset's frame and where it came from, by name."""
     files = {name: found for name in datasets if data is not None and (found := _data_file(data, name)) is not None}
-    frames: dict[str, pl.DataFrame] = {}
+    frames: dict[str, pd.DataFrame] = {}
     records: dict[str, InputRecord] = {}
     for name, path in files.items():
         frames[name], records[name] = _read_file(datasets[name], str(path), source=f"data: {path}")
@@ -46,7 +56,16 @@ def load(datasets: Mapping[str, Dataset], interval: Interval | None, *, open_dat
             case Query():
                 by_database.setdefault(dataset.database, {})[name] = dataset
             case File():
-                frames[name], records[name] = _read_file(dataset, dataset.location(interval), source=f"file: {dataset.path}")
+                root = file_root(dataset.source) if dataset.source is not None and file_root is not None else None
+                if dataset.source is not None and root is None:
+                    msg = f"file source {dataset.source!r} is not configured: set ETL_ENVIRONMENTS and ETL_ENVIRONMENT with [environments.<env>.sources.{dataset.source}]"
+                    raise LookupError(msg)
+                frames[name], records[name] = _read_file(dataset, dataset.location(interval, root=root), source=dataset.describe())
+            case Http():
+                if open_http is None:
+                    msg = f"HTTP source {dataset.source!r} is not configured: set ETL_ENVIRONMENTS and ETL_ENVIRONMENT with [environments.<env>.sources.{dataset.source}]"
+                    raise LookupError(msg)
+                frames[name], records[name] = _read_http(dataset, open_http(dataset.source), interval)
             case _:
                 msg = f"{name} is a {type(dataset).__name__}, which nothing reads"
                 raise TypeError(msg)
@@ -56,14 +75,14 @@ def load(datasets: Mapping[str, Dataset], interval: Interval | None, *, open_dat
         loaded = future.result()
         frames |= {name: frame for name, (frame, _) in loaded.items()}
         records |= {name: record for name, (_, record) in loaded.items()}
-    if empty := sorted(name for name, frame in frames.items() if not frame.height and datasets[name].empty == "fail"):
+    if empty := sorted(name for name, frame in frames.items() if not len(frame) and datasets[name].empty == "fail"):
         msg = f"{', '.join(empty)} returned no rows, which their datasets do not allow (empty='fail'): has the data landed?"
         raise EmptyInputError(msg)
     return {name: frames[name] for name in datasets}, {name: records[name] for name in datasets}
 
 
-def _read_database(database: Database, queries: Mapping[str, Query], interval: Interval | None) -> dict[str, tuple[pl.DataFrame, InputRecord]]:
-    loaded: dict[str, tuple[pl.DataFrame, InputRecord]] = {}
+def _read_database(database: Database, queries: Mapping[str, Query], interval: Interval | None) -> dict[str, tuple[pd.DataFrame, InputRecord]]:
+    loaded: dict[str, tuple[pd.DataFrame, InputRecord]] = {}
     with database.reading() as reader:
         for name, query in queries.items():
             start = time.perf_counter()
@@ -73,24 +92,40 @@ def _read_database(database: Database, queries: Mapping[str, Query], interval: I
             except Exception as error:
                 error.add_note(f"while loading {what} from database {database.name}")
                 raise
-            record = InputRecord(source=query.describe(), rows=frame.height, read_ms=ms_since(start))
+            record = InputRecord(source=query.describe(), rows=len(frame), read_ms=ms_since(start))
             log.info("loaded", extra={"dataset": name, "source": record.source, "rows": record.rows, "ms": record.read_ms})
             loaded[name] = (frame, record)
     return loaded
 
 
-def _read_file(dataset: Dataset, location: str, *, source: str) -> tuple[pl.DataFrame, InputRecord]:
+def _read_file(dataset: Dataset, location: str, *, source: str) -> tuple[pd.DataFrame, InputRecord]:
     start = time.perf_counter()
     what = f"dataset {dataset.name} ({location})"
     try:
         root = Root.at(location)
-        raw = pl.read_csv(io.BytesIO(root.read_bytes()), infer_schema=False) if location.endswith(".csv") else root.read_frame()
+        raw = pd.read_csv(io.BytesIO(root.read_bytes()), dtype=str, keep_default_na=False) if location.endswith(".csv") else root.read_frame()
         frame = conform(raw, dataset.row, what=what, naive="in_zone")
     except Exception as error:
         error.add_note(f"while loading {what}")
         raise
-    record = InputRecord(source=source, rows=frame.height, read_ms=ms_since(start))
+    record = InputRecord(source=source, rows=len(frame), read_ms=ms_since(start))
     log.info("loaded", extra={"dataset": dataset.name, "source": source, "rows": record.rows, "ms": record.read_ms})
+    return frame, record
+
+
+def _read_http(dataset: Http, source: HttpSourceProtocol, interval: Interval | None) -> tuple[pd.DataFrame, InputRecord]:
+    start = time.perf_counter()
+    path = dataset.resolve_path(interval)
+    params = dataset.resolve_params(interval)
+    what = f"dataset {dataset.name} ({dataset.method} {path})"
+    try:
+        raw = source.fetch(path, method=dataset.method, params=params, records_path=dataset.records_path, what=what)
+        frame = dataset.row.empty() if not len(raw) and not len(raw.columns) else conform(raw, dataset.row, what=what, naive="in_zone")
+    except Exception as error:
+        error.add_note(f"while loading {what} from HTTP source {dataset.source}")
+        raise
+    record = InputRecord(source=dataset.describe(), rows=len(frame), read_ms=ms_since(start))
+    log.info("loaded", extra={"dataset": dataset.name, "source": record.source, "rows": record.rows, "ms": record.read_ms})
     return frame, record
 
 

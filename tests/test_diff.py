@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-import polars as pl
+import pandas as pd
 from builders import Price, prices
 
 import etl_framework as etl
@@ -16,7 +16,7 @@ def test_keyed_rows_are_matched_by_key_and_changes_counted_by_column() -> None:
 
 def test_rows_without_a_key_compare_as_a_multiset() -> None:
     row = prices({})
-    assert diff_frames("prices", "insert", row, pl.concat([row, row]), None) == OperationDiff("prices", "insert", added=1, removed=0, changed=0)
+    assert diff_frames("prices", "insert", row, pd.concat([row, row], ignore_index=True), None) == OperationDiff("prices", "insert", added=1, removed=0, changed=0)
 
 
 def test_identical_changes_have_no_differences() -> None:

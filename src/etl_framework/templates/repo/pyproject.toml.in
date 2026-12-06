@@ -2,7 +2,7 @@
 name = "{repo}"
 version = "0.1.0"
 requires-python = ">=3.14"
-dependencies = ["etl-framework>={version},<0.{next_minor}", "polars>=2.1.0"]  # jobs build frames with polars
+dependencies = ["etl-framework>={version},<0.{next_minor}", "pandas>=3.0.6"]  # jobs work with Arrow-backed pandas frames (ADR 0001)
 
 [project.entry-points."etl_framework.jobs"]
 {job} = "jobs.{job}.job"
@@ -17,7 +17,7 @@ module-root = ""
 
 {source}
 [dependency-groups]
-dev = ["pre-commit>=4.7.0", "pytest>=9.2.0", "ruff==0.17.4", "ty==0.0.99"]
+dev = ["pandas-stubs>=3.0.5.260914", "pre-commit>=4.7.0", "pytest>=9.2.0", "ruff==0.17.4", "ty==0.0.99"]
 
 [tool.ruff]
 line-length = 200

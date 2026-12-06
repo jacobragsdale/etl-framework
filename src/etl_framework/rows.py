@@ -1,4 +1,5 @@
-"""Row schemas. A row is a class whose annotations are a table's columns, in order:
+"""Row schemas and Arrow-backed pandas frames (ADR 0001). A row is a class whose annotations are a table's columns, in
+order:
 
     class Position(etl.Row):
         as_of: date
@@ -10,21 +11,26 @@ A column is an `int`, `float`, `Decimal`, `str`, `bool`, `date` or `datetime`, a
 `Decimal` names its precision and scale, and a `datetime` names the zone its naive values are in, in sources and
 destinations alike; in a frame it is always UTC. Nothing is assumed about either.
 
-`conform` is the boundary: every frame that enters or leaves a job passes through it. It converts only where nothing
-is lost (an Oracle `NUMBER(10)` to an `int`, a CSV's text to a date) and reports every column it cannot convert,
-since polars itself rounds a decimal cast to a smaller scale and truncates a decimal cast to an integer, even when
-strict."""
+Frames are `pandas.DataFrame` where float columns are numpy `float64`, every other column is Arrow-backed
+(`pd.ArrowDtype`), and no column is `object`. `conform` is the boundary: every frame that enters or leaves a job passes
+through it, converting only where nothing is lost and reporting every column it cannot convert."""
 
+import math
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
-from decimal import Decimal
+from datetime import UTC, date, datetime, tzinfo
+from decimal import Decimal, InvalidOperation
 from types import NoneType, UnionType
-from typing import Annotated, ClassVar, Literal, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, ClassVar, Literal, Union, cast, get_args, get_origin, get_type_hints
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import polars as pl
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+
+from etl_framework import _arrow
+from etl_framework.errors import InvalidData
 
 MAX_PRECISION = 38
 """The most digits a decimal holds in SQL Server and Oracle alike."""
@@ -32,7 +38,10 @@ IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]{0,127}$")
 """A column name: lower-case, so it reads the same unquoted in SQL Server and Oracle, and never needs quoting."""
 
 type Kind = Literal["int", "float", "decimal", "str", "bool", "date", "datetime"]
+type FrameDtype = pd.ArrowDtype | np.dtype[np.float64]
 _KINDS: dict[type, Kind] = {int: "int", float: "float", Decimal: "decimal", str: "str", bool: "bool", date: "date", datetime: "datetime"}
+_INT_RE = re.compile(r"^[+-]?\d+$")
+_OFFSET_RE = re.compile(r"([+-]\d{2}:?\d{2}|Z)$")
 
 
 @dataclass(frozen=True)
@@ -62,15 +71,23 @@ class Column:
     name: str
     kind: Kind
     nullable: bool
-    dtype: pl.DataType
-    """The column's type in a frame."""
+    dtype: FrameDtype
+    """The column's pandas dtype in a frame: numpy `float64` for floats, `pd.ArrowDtype` for everything else."""
+    arrow_type: pa.DataType
+    """The column's canonical PyArrow type."""
     max_length: int | None = None
     precision: int | None = None
     scale: int | None = None
     zone: str | None = None
 
 
-_DTYPES: dict[Kind, pl.DataType] = {"int": pl.Int64(), "float": pl.Float64(), "str": pl.String(), "bool": pl.Boolean(), "date": pl.Date(), "datetime": pl.Datetime("us", "UTC")}
+_ARROW_TYPES: dict[Kind, pa.DataType] = {"int": pa.int64(), "float": pa.float64(), "str": pa.string(), "bool": pa.bool_(), "date": pa.date32(), "datetime": pa.timestamp("us", tz="UTC")}
+
+
+def _frame_dtype(kind: Kind, arrow_type: pa.DataType) -> FrameDtype:
+    if kind == "float":
+        return np.dtype("float64")
+    return pd.ArrowDtype(arrow_type)
 
 
 class RowError(TypeError):
@@ -103,12 +120,18 @@ class Row:
         raise KeyError(msg)
 
     @classmethod
-    def schema(cls) -> pl.Schema:
-        return pl.Schema({column.name: column.dtype for column in cls.columns})
+    def schema(cls) -> dict[str, FrameDtype]:
+        """Each column's pandas dtype, in column order."""
+        return {column.name: column.dtype for column in cls.columns}
 
     @classmethod
-    def empty(cls) -> pl.DataFrame:
-        return pl.DataFrame(schema=cls.schema())
+    def arrow_schema(cls) -> pa.Schema:
+        """The row's canonical PyArrow schema, preserving precision, scale, UTC timestamps and nullability."""
+        return pa.schema([pa.field(column.name, column.arrow_type, nullable=column.nullable) for column in cls.columns])
+
+    @classmethod
+    def empty(cls) -> pd.DataFrame:
+        return pd.DataFrame({column.name: pd.Series([], dtype=column.dtype, name=column.name) for column in cls.columns})
 
 
 def _column(row: type, name: str, hint: object) -> Column:
@@ -161,19 +184,21 @@ def _with_metadata(where: str, name: str, kind: Kind, *, nullable: bool, metadat
         if decimal is None:
             msg = f"{where}: a Decimal column names its precision and scale, as Annotated[Decimal, etl.Precision(18, 4)]"
             raise RowError(msg)
-        return Column(name, kind, nullable, pl.Decimal(decimal.precision, decimal.scale), precision=decimal.precision, scale=decimal.scale)
+        arrow_type = pa.decimal128(decimal.precision, decimal.scale)
+        return Column(name, kind, nullable, _frame_dtype(kind, arrow_type), arrow_type, precision=decimal.precision, scale=decimal.scale)
     if kind == "datetime" and zone is None:
         msg = f"{where}: a datetime column names the zone its naive values are in, as Annotated[datetime, etl.Zone('UTC')]"
         raise RowError(msg)
-    return Column(name, kind, nullable, _DTYPES[kind], max_length=max_length, zone=zone)
+    arrow_type = _ARROW_TYPES[kind]
+    return Column(name, kind, nullable, _frame_dtype(kind, arrow_type), arrow_type, max_length=max_length, zone=zone)
 
 
-class SchemaError(ValueError):
+class SchemaError(InvalidData):
     """A frame that does not match its row: every problem, one per line."""
 
     def __init__(self, what: str, problems: list[str]) -> None:
         self.problems = problems
-        super().__init__(f"{what} does not match its row:\n" + "\n".join(f"  - {problem}" for problem in problems))
+        super().__init__(f"{what} does not match its row:\n" + "\n".join(f"  - {problem}" for problem in problems), reasons=tuple(problems))
 
 
 type Naive = Literal["in_zone", "reject"]
@@ -181,16 +206,35 @@ type Naive = Literal["in_zone", "reject"]
 mistake, as in a transform's output, where every datetime is UTC."""
 
 
-def conform(frame: pl.DataFrame, row: type[Row], *, what: str, naive: Naive) -> pl.DataFrame:
+def from_arrow_table(table: pa.Table) -> pd.DataFrame:
+    """Convert a PyArrow table to an ADR 0001 pandas DataFrame: numpy `float64` for floats, `pd.ArrowDtype` for every
+    other column, and no `object` columns."""
+    columns: dict[str, pd.Series] = {}
+    for field in table.schema:
+        col = table.column(field.name)
+        if pa.types.is_floating(field.type):
+            arr = _arrow.cast_array(col, pa.float64())
+            columns[field.name] = pd.Series(arr.to_numpy(zero_copy_only=False).astype("float64", copy=False), dtype=np.dtype("float64"), name=field.name)
+        else:
+            columns[field.name] = pd.Series(col, dtype=pd.ArrowDtype(field.type), name=field.name)
+    return pd.DataFrame(columns)
+
+
+def to_arrow_table(frame: pd.DataFrame) -> pa.Table:
+    """Convert a conformed pandas DataFrame to a PyArrow table without index columns."""
+    return pa.Table.from_pandas(frame, preserve_index=False)
+
+
+def conform(frame: pd.DataFrame, row: type[Row], *, what: str, naive: Naive) -> pd.DataFrame:
     """`frame` with exactly `row`'s columns, in order and of its types, or `SchemaError` naming every column that is
     missing, extra, not convertible without loss, null where it may not be, or too long. Column names match without
     regard to case, since Oracle reports them in upper case."""
     return conform_columns(frame, row.columns, what=what, naive=naive)
 
 
-def conform_columns(frame: pl.DataFrame, columns: Sequence[Column], *, what: str, naive: Naive) -> pl.DataFrame:
+def conform_columns(frame: pd.DataFrame, columns: Sequence[Column], *, what: str, naive: Naive) -> pd.DataFrame:
     """`conform`, for some of a row's columns: those a delete matches on."""
-    by_name = {name.lower(): name for name in frame.columns}
+    by_name = {str(name).lower(): name for name in frame.columns}
     names = [column.name for column in columns]
     problems: list[str] = []
     if extra := sorted(set(by_name) - set(names)):
@@ -199,139 +243,496 @@ def conform_columns(frame: pl.DataFrame, columns: Sequence[Column], *, what: str
         problems.append(f"missing columns: {', '.join(missing)}")
     if problems:
         raise SchemaError(what, problems)
-    converted: list[pl.Series] = []
+    converted: dict[str, pd.Series] = {}
     for column in columns:
-        series, problem = _convert(frame.get_column(by_name[column.name]).alias(column.name), column, naive)
+        raw = frame[by_name[column.name]].reset_index(drop=True)
+        raw.name = column.name
+        series, problem = _convert(raw, column, naive)
         if problem is not None:
             problems.append(f"{column.name}: {problem}")
             continue
         problems.extend(f"{column.name}: {found}" for found in _invalid(series, column))
-        converted.append(series)
+        converted[column.name] = series
     if problems:
         raise SchemaError(what, problems)
-    return pl.DataFrame(converted) if converted else pl.DataFrame()
+    return pd.DataFrame(converted)
 
 
-def _convert(series: pl.Series, column: Column, naive: Naive) -> tuple[pl.Series, str | None]:
+def _series_from_arrow(array: pa.Array | pa.ChunkedArray, column: Column) -> pd.Series:
+    if column.kind == "float":
+        casted = _arrow.cast_array(array, pa.float64())
+        return pd.Series(casted.to_numpy(zero_copy_only=False).astype("float64", copy=False), dtype=np.dtype("float64"), name=column.name)
+    return pd.Series(array, dtype=column.dtype, name=column.name)
+
+
+def _all_null(length: int, column: Column) -> pd.Series:
+    if column.kind == "float":
+        return pd.Series(np.full(length, np.nan, dtype=np.float64), dtype=np.dtype("float64"), name=column.name)
+    return pd.Series(pa.nulls(length, type=column.arrow_type), dtype=column.dtype, name=column.name)
+
+
+def _convert(series: pd.Series, column: Column, naive: Naive) -> tuple[pd.Series, str | None]:  # noqa: PLR0911 -- one return per source dtype family
     """The series as the column's type, or why it cannot be converted without loss."""
     if series.dtype == column.dtype:
         return series, None
-    if series.dtype == pl.Null():
-        return series.cast(column.dtype), None
+    length = len(series)
+    if length == 0:
+        return _all_null(0, column), None
+    if isinstance(series.dtype, pd.ArrowDtype) and pa.types.is_null(series.dtype.pyarrow_dtype):
+        return _all_null(length, column), None
+    if series.dtype == object:
+        return _convert_object(series, column, naive)
+    if _is_string_dtype(series.dtype):
+        values = [_normalize_str(item) for item in series.tolist()]
+        return _PARSERS[column.kind](values, column)
     try:
-        if isinstance(series.dtype, pl.String):
-            return _PARSERS[column.kind](series.replace("", None), column)
-        return _CONVERTERS[column.kind](series, column, naive)
-    except pl.exceptions.PolarsError as error:
+        array = _to_arrow_array(series)
+    except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError, ValueError) as error:
+        return series, _first_line(error)
+    if pa.types.is_null(array.type):
+        return _all_null(length, column), None
+    try:
+        return _CONVERTERS[column.kind](array, column, naive)
+    except (pa.ArrowInvalid, pa.ArrowTypeError, ValueError) as error:
         return series, _first_line(error)
 
 
-type _Converter = Callable[[pl.Series, Column, Naive], tuple[pl.Series, str | None]]
-type _Parser = Callable[[pl.Series, Column], tuple[pl.Series, str | None]]
+def _is_string_dtype(dtype: object) -> bool:
+    if isinstance(dtype, pd.ArrowDtype):
+        return bool(pa.types.is_string(dtype.pyarrow_dtype) or pa.types.is_large_string(dtype.pyarrow_dtype) or pa.types.is_string_view(dtype.pyarrow_dtype))
+    return isinstance(dtype, pd.StringDtype)
 
 
-def _numeric(series: pl.Series, column: Column, _naive: Naive) -> tuple[pl.Series, str | None]:
-    """A numeric cast that loses nothing: polars rounds a decimal to a smaller scale and truncates one to an integer,
-    so a value that does not survive the cast back unchanged fails it."""
-    if not series.dtype.is_numeric():
-        return series, f"{series.dtype} cannot become {column.dtype}"
-    if series.dtype.is_float() and not series.drop_nulls().is_finite().all():
-        return series, "NaN or infinite values"
-    if column.kind != "float" and series.dtype.is_float():
-        return series, f"{series.dtype} is inexact: convert it to {column.dtype} in the transform, rounding as the data needs"
-    converted = series.cast(column.dtype, strict=True)
-    if column.kind != "float" and (lost := int((converted.cast(series.dtype) != series).sum())):
-        return series, f"{lost} of {series.len()} values change when stored as {column.dtype}"
-    return converted, None
+def _normalize_str(item: object) -> str | None:
+    if item is None or item is pd.NA:
+        return None
+    if isinstance(item, float) and math.isnan(item):
+        return None
+    text = str(item)
+    return None if text == "" else text
 
 
-def _boolean(series: pl.Series, column: Column, _naive: Naive) -> tuple[pl.Series, str | None]:
-    if not series.dtype.is_integer():
-        return series, f"{series.dtype} cannot become {column.dtype}"
-    if not series.drop_nulls().is_in([0, 1]).all():
-        return series, f"{series.dtype} values other than 0 and 1 are not booleans"
-    return series.cast(pl.Boolean), None
+def _to_arrow_array(series: pd.Series) -> pa.Array | pa.ChunkedArray:
+    if isinstance(series.dtype, pd.ArrowDtype):
+        return pa.array(series.array, type=series.dtype.pyarrow_dtype)
+    return pa.Array.from_pandas(series)
 
 
-def _date(series: pl.Series, column: Column, _naive: Naive) -> tuple[pl.Series, str | None]:
+def _convert_object(series: pd.Series, column: Column, naive: Naive) -> tuple[pd.Series, str | None]:  # noqa: PLR0911 -- handles every Python scalar family without loss
+    """Convert an `object` series (such as Python `Decimal`, `date`, `datetime`, or `str` scalars) without loss."""
+    raw = series.tolist()
+    non_null = [value for value in raw if not _is_missing(value)]
+    if not non_null:
+        return _all_null(len(raw), column), None
+    if all(isinstance(value, str) for value in non_null):
+        return _PARSERS[column.kind]([_normalize_str(value) for value in raw], column)
+    if column.kind == "decimal":
+        return _object_to_decimal(raw, column)
+    if column.kind == "int":
+        return _object_to_int(raw, column)
+    if column.kind == "float":
+        return _object_to_float(raw, column)
+    if column.kind == "bool":
+        return _object_to_bool(raw, column)
+    if column.kind == "date":
+        return _object_to_date(raw, column)
+    if column.kind == "datetime":
+        return _object_to_datetime(raw, column, naive)
+    kinds = sorted({type(value).__name__ for value in non_null})
+    return series, f"object ({', '.join(kinds)}) cannot become {column.dtype}"
+
+
+def _is_missing(value: object) -> bool:
+    if value is None or value is pd.NA or value is pd.NaT:
+        return True
+    return isinstance(value, float) and math.isnan(value)
+
+
+def _object_to_decimal(raw: list[object], column: Column) -> tuple[pd.Series, str | None]:
+    precision, scale = column.precision, column.scale
+    if precision is None or scale is None:  # pragma: no cover -- guaranteed for decimal columns
+        msg = f"{column.name} lacks precision or scale"
+        raise AssertionError(msg)
+    quant = Decimal(10) ** -scale
+    limit = Decimal(10) ** (precision - scale)
+    out: list[Decimal | None] = []
+    lost = 0
+    for value in raw:
+        if value is None or value is pd.NA:
+            out.append(None)
+            continue
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                return pd.Series(raw, name=column.name), "NaN or infinite values"
+            return pd.Series(raw, name=column.name), f"float is inexact: convert it to {column.dtype} in the transform, rounding as the data needs"
+        if isinstance(value, bool) or not isinstance(value, int | Decimal):
+            return pd.Series(raw, name=column.name), f"{type(value).__name__} cannot become {column.dtype}"
+        dec = Decimal(value) if isinstance(value, int) else value
+        if not dec.is_finite():
+            return pd.Series(raw, name=column.name), "NaN or infinite values"
+        try:
+            rounded = dec.quantize(quant)
+        except InvalidOperation:
+            lost += 1
+            out.append(None)
+            continue
+        if rounded != dec or abs(rounded) >= limit:
+            lost += 1
+            out.append(None)
+        else:
+            out.append(rounded)
+    if lost:
+        return pd.Series(raw, name=column.name), f"{lost} of {len(raw)} values change when stored as {column.arrow_type}"
+    return _series_from_arrow(pa.array(out, type=column.arrow_type), column), None
+
+
+def _object_to_int(raw: list[object], column: Column) -> tuple[pd.Series, str | None]:
+    out: list[int | None] = []
+    lost = 0
+    for value in raw:
+        if value is None or value is pd.NA:
+            out.append(None)
+            continue
+        parsed, error = _scalar_to_int(value, column)
+        if error is not None:
+            return pd.Series(raw, name=column.name), error
+        if parsed is None:
+            lost += 1
+        out.append(parsed)
+    if lost:
+        return pd.Series(raw, name=column.name), f"{lost} of {len(raw)} values change when stored as {column.arrow_type}"
+    return _series_from_arrow(pa.array(out, type=column.arrow_type), column), None
+
+
+def _scalar_to_int(value: object, column: Column) -> tuple[int | None, str | None]:
+    if isinstance(value, float):
+        reason = "NaN or infinite values" if not math.isfinite(value) else f"float is inexact: convert it to {column.dtype} in the transform, rounding as the data needs"
+        return None, reason
+    if isinstance(value, bool):
+        return None, f"bool cannot become {column.dtype}"
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None, "NaN or infinite values"
+        as_int = int(value)
+        return (as_int, None) if Decimal(as_int) == value and -(2**63) <= as_int < 2**63 else (None, None)
+    if isinstance(value, int):
+        return (value, None) if -(2**63) <= value < 2**63 else (None, None)
+    return None, f"{type(value).__name__} cannot become {column.dtype}"
+
+
+def _object_to_float(raw: list[object], column: Column) -> tuple[pd.Series, str | None]:
+    out: list[float] = []
+    for value in raw:
+        if value is None or value is pd.NA:
+            out.append(float("nan"))
+            continue
+        if isinstance(value, bool) or not isinstance(value, int | float | Decimal):
+            return pd.Series(raw, name=column.name), f"{type(value).__name__} cannot become {column.dtype}"
+        as_float = float(value)
+        if not math.isfinite(as_float):
+            return pd.Series(raw, name=column.name), "NaN or infinite values"
+        out.append(as_float)
+    return pd.Series(np.array(out, dtype=np.float64), dtype=np.dtype("float64"), name=column.name), None
+
+
+def _object_to_bool(raw: list[object], column: Column) -> tuple[pd.Series, str | None]:
+    out: list[bool | None] = []
+    for value in raw:
+        if value is None or value is pd.NA:
+            out.append(None)
+        elif isinstance(value, bool):
+            out.append(value)
+        elif isinstance(value, int) and value in {0, 1}:
+            out.append(bool(value))
+        else:
+            return pd.Series(raw, name=column.name), f"{type(value).__name__} values other than bool, 0 and 1 are not booleans"
+    return _series_from_arrow(pa.array(out, type=column.arrow_type), column), None
+
+
+def _object_to_date(raw: list[object], column: Column) -> tuple[pd.Series, str | None]:
+    out: list[date | None] = []
+    for value in raw:
+        if value is None or value is pd.NA or value is pd.NaT:
+            out.append(None)
+        elif isinstance(value, datetime):
+            if (value.hour, value.minute, value.second, value.microsecond) != (0, 0, 0, 0):
+                return pd.Series(raw, name=column.name), "datetimes with a time of day are not dates"
+            out.append(value.date())
+        elif isinstance(value, date):
+            out.append(value)
+        else:
+            return pd.Series(raw, name=column.name), f"{type(value).__name__} cannot become {column.dtype}"
+    return _series_from_arrow(pa.array(out, type=column.arrow_type), column), None
+
+
+def _object_to_datetime(raw: list[object], column: Column, naive: Naive) -> tuple[pd.Series, str | None]:
+    out: list[datetime | None] = []
+    zone_info = ZoneInfo(column.zone) if column.zone is not None else UTC
+    for value in raw:
+        if value is None or value is pd.NA or value is pd.NaT:
+            out.append(None)
+            continue
+        moment = value.to_pydatetime() if isinstance(value, pd.Timestamp) else value
+        if not isinstance(moment, datetime):
+            return pd.Series(raw, name=column.name), f"{type(moment).__name__} is not a datetime"
+        if moment.tzinfo is not None:
+            out.append(moment.astimezone(UTC))
+        elif naive == "reject":
+            return pd.Series(raw, name=column.name), f"naive datetimes: give them a zone, as .dt.tz_localize({column.zone!r}), or convert them to UTC"
+        else:
+            localized = _localize_pydatetime(moment, zone_info)
+            if localized is None:
+                return pd.Series(raw, name=column.name), f"ambiguous or nonexistent wall time {moment} in {column.zone}"
+            out.append(localized.astimezone(UTC))
+    return _series_from_arrow(pa.array(out, type=column.arrow_type), column), None
+
+
+def _localize_pydatetime(moment: datetime, zone: tzinfo) -> datetime | None:
+    """Attach `zone` to a naive datetime, returning None if the wall time is ambiguous or does not exist (DST)."""
+    first = moment.replace(tzinfo=zone, fold=0)
+    second = moment.replace(tzinfo=zone, fold=1)
+    if first.utcoffset() != second.utcoffset():
+        return None
+    roundtrip = first.astimezone(UTC).astimezone(zone)
+    if roundtrip.replace(tzinfo=None) != moment:
+        return None
+    return first
+
+
+type _Converter = Callable[[pa.Array | pa.ChunkedArray, Column, Naive], tuple[pd.Series, str | None]]
+type _Parser = Callable[[list[str | None], Column], tuple[pd.Series, str | None]]
+
+
+def _numeric(array: pa.Array | pa.ChunkedArray, column: Column, _naive: Naive) -> tuple[pd.Series, str | None]:
+    """A numeric cast that loses nothing: verifies exact round-trip so nothing rounds or truncates silently."""
+    src = array.type
+    if not (pa.types.is_integer(src) or pa.types.is_floating(src) or pa.types.is_decimal(src)):
+        return pd.Series(dtype=object, name=column.name), f"{src} cannot become {column.arrow_type}"
+    if pa.types.is_floating(src):
+        return _from_floating(array, column)
+    if column.kind == "float":
+        casted = _arrow.cast_array(array, pa.float64(), safe=False)
+        if _arrow.has_non_finite(casted):
+            return pd.Series(dtype=object, name=column.name), "NaN or infinite values"
+        return _series_from_arrow(casted, column), None
+    try:
+        converted = _arrow.cast_array(array, column.arrow_type, safe=True)
+    except pa.ArrowInvalid:
+        lost = _count_lossy_numeric(array, column)
+        return pd.Series(dtype=object, name=column.name), f"{lost} of {len(array)} values change when stored as {column.arrow_type}"
+    return _series_from_arrow(converted, column), None
+
+
+def _from_floating(array: pa.Array | pa.ChunkedArray, column: Column) -> tuple[pd.Series, str | None]:
+    if _arrow.has_non_finite(array):
+        return pd.Series(dtype=object, name=column.name), "NaN or infinite values"
+    if column.kind != "float":
+        return pd.Series(dtype=object, name=column.name), f"{array.type} is inexact: convert it to {column.arrow_type} in the transform, rounding as the data needs"
+    return _series_from_arrow(_arrow.cast_array(array, pa.float64()), column), None
+
+
+def _count_lossy_numeric(array: pa.Array | pa.ChunkedArray, column: Column) -> int:
+    """Count values that cannot fit in `column.arrow_type` without rounding, truncation, or overflow."""
+    values = array.to_pylist()
+    if column.kind == "decimal" and column.precision is not None and column.scale is not None:
+        quant = Decimal(10) ** -column.scale
+        limit = Decimal(10) ** (column.precision - column.scale)
+        lost = 0
+        for value in values:
+            if value is None:
+                continue
+            dec = Decimal(value) if isinstance(value, int) else cast("Decimal", value)
+            try:
+                rounded = dec.quantize(quant)
+            except InvalidOperation:
+                lost += 1
+                continue
+            if rounded != dec or abs(rounded) >= limit:
+                lost += 1
+        return max(lost, 1)
+    lost = 0
+    for value in values:
+        if value is None:
+            continue
+        dec = Decimal(value) if isinstance(value, int) else cast("Decimal", value)
+        as_int = int(dec)
+        if Decimal(as_int) != dec or not (-(2**63) <= as_int < 2**63):
+            lost += 1
+    return max(lost, 1)
+
+
+def _boolean(array: pa.Array | pa.ChunkedArray, column: Column, _naive: Naive) -> tuple[pd.Series, str | None]:
+    if pa.types.is_boolean(array.type):
+        return _series_from_arrow(array, column), None
+    if not pa.types.is_integer(array.type):
+        return pd.Series(dtype=object, name=column.name), f"{array.type} cannot become {column.arrow_type}"
+    valid = _arrow.is_in(array, pa.array([0, 1], type=array.type))
+    if not _arrow.all_true(valid):
+        return pd.Series(dtype=object, name=column.name), f"{array.type} values other than 0 and 1 are not booleans"
+    return _series_from_arrow(_arrow.cast_array(array, pa.bool_()), column), None
+
+
+def _date(array: pa.Array | pa.ChunkedArray, column: Column, _naive: Naive) -> tuple[pd.Series, str | None]:
     """Oracle's DATE holds a time of day too: a value at midnight is a date, and one with a time is not."""
-    if not isinstance(series.dtype, pl.Datetime):
-        return series, f"{series.dtype} cannot become {column.dtype}"
-    as_date = series.cast(pl.Date)
-    if (series != as_date.cast(series.dtype)).any():
-        return series, "datetimes with a time of day are not dates"
-    return as_date, None
+    if pa.types.is_date(array.type):
+        return _series_from_arrow(_arrow.cast_array(array, pa.date32()), column), None
+    if not pa.types.is_timestamp(array.type):
+        return pd.Series(dtype=object, name=column.name), f"{array.type} cannot become {column.arrow_type}"
+    if array.type.tz is not None:
+        return pd.Series(dtype=object, name=column.name), f"{array.type} cannot become {column.arrow_type}"
+    as_date = _arrow.cast_array(array, pa.date32(), safe=False)
+    back = _arrow.cast_array(as_date, array.type)
+    if _arrow.any_true(_arrow.not_equal(array, back)):
+        return pd.Series(dtype=object, name=column.name), "datetimes with a time of day are not dates"
+    return _series_from_arrow(as_date, column), None
 
 
-def _not_convertible(series: pl.Series, column: Column, _naive: Naive) -> tuple[pl.Series, str | None]:
-    return series, f"{series.dtype} cannot become {column.dtype}"
+def _not_convertible(array: pa.Array | pa.ChunkedArray, column: Column, _naive: Naive) -> tuple[pd.Series, str | None]:
+    return pd.Series(dtype=object, name=column.name), f"{array.type} cannot become {column.arrow_type}"
 
 
-def _parse_text(series: pl.Series, _column: Column) -> tuple[pl.Series, str | None]:
-    return series, None
+def _parse_text(values: list[str | None], column: Column) -> tuple[pd.Series, str | None]:
+    return _series_from_arrow(pa.array(values, type=pa.string()), column), None
 
 
-def _parse_boolean(text: pl.Series, _column: Column) -> tuple[pl.Series, str | None]:
-    lowered = text.str.to_lowercase()
-    if not lowered.drop_nulls().is_in(["true", "false", "1", "0"]).all():
-        return text, "text other than true, false, 1 or 0 is not a boolean"
-    return lowered.is_in(["true", "1"]).zip_with(lowered.is_not_null(), pl.Series([None], dtype=pl.Boolean)), None
+def _parse_boolean(values: list[str | None], column: Column) -> tuple[pd.Series, str | None]:
+    out: list[bool | None] = []
+    for item in values:
+        if item is None:
+            out.append(None)
+        elif (lower := item.lower()) in {"true", "1"}:
+            out.append(True)
+        elif lower in {"false", "0"}:
+            out.append(False)
+        else:
+            return pd.Series(dtype=object, name=column.name), "text other than true, false, 1 or 0 is not a boolean"
+    return _series_from_arrow(pa.array(out, type=pa.bool_()), column), None
 
 
-def _parse_decimal(text: pl.Series, column: Column) -> tuple[pl.Series, str | None]:
-    """polars rounds text with more decimal places than the scale, so they are counted first."""
-    if not text.drop_nulls().str.contains(rf"^[+-]?\d+(\.\d{{0,{column.scale}}})?$").all():
-        return text, f"text that is not a number with at most {column.scale} decimal places"
-    return text.cast(column.dtype, strict=True), None
+def _parse_decimal(values: list[str | None], column: Column) -> tuple[pd.Series, str | None]:
+    """Count decimal places before converting so nothing rounds silently."""
+    pattern = re.compile(rf"^[+-]?\d+(\.\d{{0,{column.scale}}})?$")
+    precision, scale = column.precision, column.scale
+    if precision is None or scale is None:  # pragma: no cover -- guaranteed for decimal columns
+        msg = f"{column.name} lacks precision or scale"
+        raise AssertionError(msg)
+    quant = Decimal(10) ** -scale
+    limit = Decimal(10) ** (precision - scale)
+    out: list[Decimal | None] = []
+    for item in values:
+        if item is None:
+            out.append(None)
+            continue
+        if not pattern.match(item):
+            return pd.Series(dtype=object, name=column.name), f"text that is not a number with at most {scale} decimal places"
+        dec = Decimal(item).quantize(quant)
+        if abs(dec) >= limit:
+            return pd.Series(dtype=object, name=column.name), f"value {item!r} overflows {column.arrow_type}"
+        out.append(dec)
+    return _series_from_arrow(pa.array(out, type=column.arrow_type), column), None
 
 
-def _parse_number(text: pl.Series, column: Column) -> tuple[pl.Series, str | None]:
-    return text.cast(column.dtype, strict=True), None
+def _parse_int(values: list[str | None], column: Column) -> tuple[pd.Series, str | None]:
+    out: list[int | None] = []
+    for item in values:
+        if item is None:
+            out.append(None)
+            continue
+        if not _INT_RE.match(item):
+            return pd.Series(dtype=object, name=column.name), f"text {item!r} is not an integer"
+        parsed = int(item)
+        if not (-(2**63) <= parsed < 2**63):
+            return pd.Series(dtype=object, name=column.name), f"integer {item!r} overflows int64"
+        out.append(parsed)
+    return _series_from_arrow(pa.array(out, type=pa.int64()), column), None
 
 
-def _parse_date(text: pl.Series, _column: Column) -> tuple[pl.Series, str | None]:
-    return text.str.to_date("%Y-%m-%d", strict=True), None
+def _parse_float(values: list[str | None], column: Column) -> tuple[pd.Series, str | None]:
+    out: list[float] = []
+    for item in values:
+        if item is None:
+            out.append(float("nan"))
+            continue
+        try:
+            parsed = float(item)
+        except ValueError:
+            return pd.Series(dtype=object, name=column.name), f"text {item!r} is not a float"
+        if not math.isfinite(parsed):
+            return pd.Series(dtype=object, name=column.name), "NaN or infinite values"
+        out.append(parsed)
+    return pd.Series(np.array(out, dtype=np.float64), dtype=np.dtype("float64"), name=column.name), None
 
 
-def _parse_instant(text: pl.Series, column: Column) -> tuple[pl.Series, str | None]:
-    return _parse_datetime(text, column), None
+def _parse_date(values: list[str | None], column: Column) -> tuple[pd.Series, str | None]:
+    out: list[date | None] = []
+    for item in values:
+        if item is None:
+            out.append(None)
+            continue
+        if len(item) != len("2026-11-05"):
+            return pd.Series(dtype=object, name=column.name), f"text {item!r} is not a YYYY-MM-DD date"
+        try:
+            out.append(date.fromisoformat(item))
+        except ValueError as error:
+            return pd.Series(dtype=object, name=column.name), _first_line(error)
+    return _series_from_arrow(pa.array(out, type=pa.date32()), column), None
 
 
-def _parse_datetime(text: pl.Series, column: Column) -> pl.Series:
+def _parse_datetime(values: list[str | None], column: Column) -> tuple[pd.Series, str | None]:
     """ISO 8601 text: with an offset, an instant; without one, a time in the column's zone."""
-    with_offset = text.str.contains(r"([+-]\d{2}:?\d{2}|Z)$")
-    aware = text.filter(with_offset.fill_null(value=False))
-    if aware.len() == text.drop_nulls().len():
-        return text.str.to_datetime(strict=True, time_zone="UTC", time_unit="us")
-    if aware.len():
-        msg = "some values carry an offset and some do not"
-        raise pl.exceptions.InvalidOperationError(msg)
-    return text.str.to_datetime(strict=True, time_unit="us").dt.replace_time_zone(column.zone, ambiguous="raise", non_existent="raise").dt.convert_time_zone("UTC")
+    non_null = [item for item in values if item is not None]
+    aware = [item for item in non_null if _OFFSET_RE.search(item)]
+    if aware and len(aware) != len(non_null):
+        return pd.Series(dtype=object, name=column.name), "some values carry an offset and some do not"
+    zone_info = ZoneInfo(column.zone) if column.zone is not None else UTC
+    out: list[datetime | None] = []
+    for item in values:
+        if item is None:
+            out.append(None)
+            continue
+        try:
+            moment = datetime.fromisoformat(item)
+        except ValueError as error:
+            return pd.Series(dtype=object, name=column.name), _first_line(error)
+        if moment.tzinfo is not None:
+            out.append(moment.astimezone(UTC))
+        else:
+            localized = _localize_pydatetime(moment, zone_info)
+            if localized is None:
+                return pd.Series(dtype=object, name=column.name), f"ambiguous or nonexistent wall time {item!r} in {column.zone}"
+            out.append(localized.astimezone(UTC))
+    return _series_from_arrow(pa.array(out, type=column.arrow_type), column), None
 
 
-def _to_utc(series: pl.Series, column: Column, naive: Naive) -> tuple[pl.Series, str | None]:
-    dtype = series.dtype
-    if not isinstance(dtype, pl.Datetime):
-        return series, f"{dtype} is not a datetime"
-    if dtype.time_zone is not None:
-        return series.dt.convert_time_zone("UTC").dt.cast_time_unit("us"), None
+def _to_utc(array: pa.Array | pa.ChunkedArray, column: Column, naive: Naive) -> tuple[pd.Series, str | None]:
+    if not pa.types.is_timestamp(array.type):
+        return pd.Series(dtype=object, name=column.name), f"{array.type} is not a datetime"
+    if array.type.tz is not None:
+        return _series_from_arrow(_arrow.cast_array(array, pa.timestamp("us", tz="UTC"), safe=True), column), None
     if naive == "reject":
-        return series, f"naive datetimes: give them a zone, as .dt.replace_time_zone({column.zone!r}), or convert them to UTC"
-    return series.dt.cast_time_unit("us").dt.replace_time_zone(column.zone, ambiguous="raise", non_existent="raise").dt.convert_time_zone("UTC"), None
+        return pd.Series(dtype=object, name=column.name), f"naive datetimes: give them a zone, as .dt.tz_localize({column.zone!r}), or convert them to UTC"
+    in_us = _arrow.cast_array(array, pa.timestamp("us"), safe=True)
+    localized = _arrow.assume_timezone(in_us, column.zone or "UTC", ambiguous="raise", nonexistent="raise")
+    return _series_from_arrow(_arrow.cast_array(localized, pa.timestamp("us", tz="UTC")), column), None
 
 
 _CONVERTERS: dict[Kind, _Converter] = {"int": _numeric, "float": _numeric, "decimal": _numeric, "bool": _boolean, "date": _date, "datetime": _to_utc, "str": _not_convertible}
-_PARSERS: dict[Kind, _Parser] = {"str": _parse_text, "bool": _parse_boolean, "decimal": _parse_decimal, "int": _parse_number, "float": _parse_number, "date": _parse_date, "datetime": _parse_instant}
+_PARSERS: dict[Kind, _Parser] = {"str": _parse_text, "bool": _parse_boolean, "decimal": _parse_decimal, "int": _parse_int, "float": _parse_float, "date": _parse_date, "datetime": _parse_datetime}
 
 
-def _invalid(series: pl.Series, column: Column) -> list[str]:
+def _invalid(series: pd.Series, column: Column) -> list[str]:
     problems: list[str] = []
-    if not column.nullable and (nulls := series.null_count()):
+    if not column.nullable and (nulls := int(series.isna().sum())):
         problems.append(f"{nulls} nulls in a column that may not be null")
-    if column.kind == "float" and not series.drop_nulls().is_finite().all():
-        problems.append("NaN or infinite values")
-    if column.max_length is not None and (longest := series.str.len_chars().max()) is not None and int(str(longest)) > column.max_length:
-        problems.append(f"values up to {longest} characters, longer than its MaxLength({column.max_length})")
+    if column.kind == "float":
+        arr = series.to_numpy(dtype=np.float64, copy=False)
+        if bool(np.isinf(arr).any()):
+            problems.append("NaN or infinite values")
+    if column.max_length is not None and len(series):
+        lengths = _arrow.utf8_length(pa.array(series.array, type=pa.string()))
+        longest = _arrow.max_scalar(lengths)
+        if isinstance(longest, int) and longest > column.max_length:
+            problems.append(f"values up to {longest} characters, longer than its MaxLength({column.max_length})")
     return problems
 
 

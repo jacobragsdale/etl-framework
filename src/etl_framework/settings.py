@@ -82,11 +82,16 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,  # an error would otherwise print every secret beside the field it is missing
     )
 
+    environments: str | None = None
+    """Optional `environments.toml` file (path or `package:file.toml`, aligned with `trellis`) defining named sources,
+    destinations and alerting routes with lazy `${VAR}` substitution."""
+    environment: str | None = None
+    """Section of `environments.toml` to use, such as `dev`, `qa` or `prod`."""
     snapshot_root: str | None = None
     """Where `etl run` saves its snapshots, and where a replay finds a run by its id: a path, or a URL such as
     `abfs://runs@account.dfs.core.windows.net/etl`. A run from Python saves in its repo's `snapshots/` instead."""
     databases: dict[str, DatabaseSettings] = Field(default_factory=dict)
-    """Each database a job reads or writes, by the name its datasets and tables give."""
+    """Each database a job reads or writes, by the name its datasets and tables give (env-var alternative to `environments.toml`)."""
 
     def snapshots(self) -> Root:
         if self.snapshot_root is None:

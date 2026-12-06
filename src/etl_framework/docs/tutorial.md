@@ -33,12 +33,13 @@ uv run pytest
 The output should end with this, with your own time:
 
 ```text
-============================== 9 passed in 1.69s ===============================
+============================== 11 passed in 1.20s ==============================
 ```
 
-Notice that three of those tests are the job's contract tests, in `jobs/prices/tests/test_contract.py`: its default
-params validate, it runs on its fixture with every check passing, and its code cannot reach a database through its
-imports. You wrote none of them.
+Notice that five of those tests are the job's Architecture and Conformance tests, in `jobs/prices/tests/test_contract.py`:
+its `Meta` operational contract is complete, its default params validate, it runs on its fixture with every check
+passing, its fixture run is deterministic and idempotent, and its code cannot reach a database through its imports. You
+wrote none of them.
 
 ## Run the job on its fixture
 
@@ -136,12 +137,13 @@ uv run --env-file .env etl run prices --params jobs/prices/params/default.json -
 echo $?
 ```
 
-You should see a warning naming the reason, a summary with `"status":"failed"` and `"reasons":1`, and an exit code of 1:
+You should see a warning naming the reason, a summary with `"status":"failed"`, `"reasons":1`, `"exit_code":4`, and an
+exit code of `4` (`CheckFailed` — fail fast, do not retry):
 
 ```text
 {"time":"...","level":"warning","logger":"etl_framework.runs","message":"not writing: check: trades have sides other than BUY and SELL: ['BYU']","run_id":"...","job":"prices"}
-{"time":"...","level":"info","logger":"etl_framework.runs","message":"run summary","run_id":"...","job":"prices","status":"failed","interval":"2026-11-05..2026-11-06","labels":{},"inputs":{"trades":5,"accounts":3},"outputs":{"positions":{"insert":3},"activity":{"upsert":2}},"reasons":1,"error":null,"publishes":{},"run_ms":...}
-1
+{"time":"...","level":"info","logger":"etl_framework.runs","message":"run summary","run_id":"...","job":"prices","status":"failed","interval":"2026-11-05..2026-11-06","labels":{},"inputs":{"trades":5,"accounts":3},"outputs":{"positions":{"insert":3},"activity":{"upsert":2}},"reasons":1,"error":null,"exit_code":4,"failure_kind":"check_failed","owner":"Fixed Income Quant (jacob)","tier":"standard","publishes":{},"run_ms":...}
+4
 ```
 
 The reason comes from the job's own `check` in `jobs/prices/job.py`. A run that has a reason writes nothing to any

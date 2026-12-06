@@ -3,7 +3,13 @@
 etl-framework is a package that ETL job repos depend on, modelled on
 [portfolio-optim](https://github.com/jacobragsdale/portfolio-optim)'s idea: the core owns the run loop, so job code is
 pure and every run replays. It was designed on 2026-11-06 and built as 0.1.0 the same day. The docs for job authors,
-in `src/etl_framework/docs/`, describe the result; this page records the decisions and their reasons.
+in `src/etl_framework/docs/`, describe the result; this page records the initial 0.1.0 decisions and their reasons.
+
+> [!NOTE]
+> Later architecture decisions superseded several 0.1.0 choices below: frames moved from Polars to Arrow-backed Pandas
+> in [ADR 0001](adr/0001-pandas-with-arrow-backed-columns.md), and firm-wide Airflow 3 Asset orchestration, `Meta`,
+> structured exit codes (`0/1/2/3/4`), built-in Slack/Email alerting, `environments.toml`, non-SQL sinks, and
+> `etl manifest` are documented in [Platform architecture and Airflow 3 orchestration](platform-and-airflow3-design.md).
 
 ## The problem
 

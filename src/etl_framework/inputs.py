@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, Self, overload, override
 
-import polars as pl
+import pandas as pd
 
 from etl_framework.interval import Interval
 from etl_framework.rows import IDENTIFIER, Row
@@ -53,8 +53,8 @@ class Dataset:
     @overload
     def __get__(self, instance: None, owner: type) -> Self: ...
     @overload
-    def __get__(self, instance: Inputs, owner: type) -> pl.DataFrame: ...
-    def __get__(self, instance: Inputs | None, owner: type) -> Self | pl.DataFrame:
+    def __get__(self, instance: Inputs, owner: type) -> pd.DataFrame: ...
+    def __get__(self, instance: Inputs | None, owner: type) -> Self | pd.DataFrame:
         if instance is None:
             return self
         return instance.frames[self.name]
@@ -92,14 +92,18 @@ class File(Dataset):
     `rates/{start:%Y-%m-%d}.csv`. A CSV's values are text, which the row converts, so `001234` stays a string where
     the row says so; an empty field is null."""
 
-    def __init__(self, row: type[Row], *, path: str, empty: Empty) -> None:
+    def __init__(self, row: type[Row], *, path: str, empty: Empty, source: str | None = None) -> None:
         super().__init__(row, empty=empty, base=_caller_folder())
         if not path.endswith((".csv", ".parquet")):
             msg = f"{path}: a file dataset is .csv or .parquet"
             raise ValueError(msg)
+        if source is not None and not IDENTIFIER.match(source):
+            msg = f"source {source!r}: a source's name is lower-case letters, digits and underscores"
+            raise ValueError(msg)
         self.path = path
+        self.source = source
 
-    def location(self, interval: Interval | None) -> str:
+    def location(self, interval: Interval | None, *, root: str | None = None) -> str:
         """The path for a run: absolute, or a URL."""
         path = self.path
         if "{" in path:
@@ -107,11 +111,58 @@ class File(Dataset):
                 msg = f"{path} formats the interval, and this run has none: give it one"
                 raise ValueError(msg)
             path = path.format(start=interval.start, end=interval.end)
-        return path if "://" in path else str(self.base / path)
+        if "://" in path:
+            return path
+        if root is not None:
+            return f"{root.rstrip('/')}/{path.lstrip('/')}"
+        return str(self.base / path)
 
     @override
     def describe(self) -> str:
-        return f"file: {self.path}"
+        prefix = f"file:{self.source}" if self.source is not None else "file"
+        return f"{prefix}: {self.path}"
+
+
+class Http(Dataset):
+    """Rows fetched from a JSON HTTP/REST endpoint configured as a named source in `environments.toml`. `{start}` and
+    `{end}` in `path` format the interval's ends; query `params` may also format `{start}` and `{end}`."""
+
+    def __init__(  # noqa: PLR0913 -- dataset declaration keywords
+        self, row: type[Row], *, source: str, path: str, empty: Empty, method: Literal["GET", "POST"] = "GET", params: Mapping[str, str] | None = None, records_path: str | None = None
+    ) -> None:
+        super().__init__(row, empty=empty, base=_caller_folder())
+        if not IDENTIFIER.match(source):
+            msg = f"source {source!r}: a source's name is lower-case letters, digits and underscores"
+            raise ValueError(msg)
+        self.source = source
+        self.path = path
+        self.method = method
+        self.params = dict(params or {})
+        self.records_path = records_path
+
+    def resolve_path(self, interval: Interval | None) -> str:
+        if "{" not in self.path:
+            return self.path
+        if interval is None:
+            msg = f"{self.path} formats the interval, and this run has none: give it one"
+            raise ValueError(msg)
+        return self.path.format(start=interval.start, end=interval.end)
+
+    def resolve_params(self, interval: Interval | None) -> dict[str, str]:
+        resolved: dict[str, str] = {}
+        for key, value in self.params.items():
+            if "{" in value:
+                if interval is None:
+                    msg = f"{self.path} param {key!r} formats the interval, and this run has none: give it one"
+                    raise ValueError(msg)
+                resolved[key] = value.format(start=interval.start, end=interval.end)
+            else:
+                resolved[key] = value
+        return resolved
+
+    @override
+    def describe(self) -> str:
+        return f"http:{self.source}: {self.method} {self.path}"
 
 
 def _caller_folder() -> Path:
@@ -127,7 +178,7 @@ def _caller_folder() -> Path:
 class Inputs:
     """Base for a job's `Inputs`. Each class attribute that is a `Query` or a `File` is a dataset the job reads."""
 
-    def __init__(self, frames: Mapping[str, pl.DataFrame], *, interval: Interval | None) -> None:
+    def __init__(self, frames: Mapping[str, pd.DataFrame], *, interval: Interval | None) -> None:
         self.frames = dict(frames)
         """Each dataset's frame, by its name."""
         self.interval = interval

@@ -36,6 +36,7 @@ def test_describe_prints_the_contract_as_json(capsys: pytest.CaptureFixture[str]
     assert main(["describe", "etl_framework.example.job"]) == 0
     described = json.loads(capsys.readouterr().out)
     assert described["outputs"]["positions"] | {"columns": []} == {
+        "kind": "table",
         "database": "warehouse",
         "table": "daily_positions",
         "write": "ReplaceWhere",
