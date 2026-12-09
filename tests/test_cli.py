@@ -1,55 +1,128 @@
 import json
-import os
+import tomllib
 from pathlib import Path
 
 import pytest
+from fi_job_contract.manifest import load_manifest
 
-from etl_framework.cli import main
-from etl_framework.example import job
+from job_framework import docs
+from job_framework.cli import main
 
-EXAMPLE = Path(job.__file__).parent
-RUN = ["run", "etl_framework.example.job", "--params", str(EXAMPLE / "params/default.json"), "--data", str(EXAMPLE / "tests/fixture"), "--interval", "2026-11-05..2026-11-06"]
+EXAMPLE = "job_framework.example.job"
+ENVIRONMENTS = """
+[environments.dev]
+snapshot_root = "snapshots"
 
+[environments.dev.destinations.warehouse]
+kind = "parquet-table"
+root = "warehouse"
 
-@pytest.fixture(autouse=True)
-def snapshot_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    for name in [name for name in os.environ if name.startswith("ETL_")]:
-        monkeypatch.delenv(name)
-    monkeypatch.setenv("ETL_SNAPSHOT_ROOT", str(tmp_path / "snapshots"))
-    return tmp_path / "snapshots"
-
-
-def test_a_run_that_passes_every_check_exits_zero() -> None:
-    assert main(RUN) == 0
+[environments.prod]
+"""
 
 
-def test_a_run_that_cannot_publish_exits_nonzero() -> None:
-    assert main([*RUN, "--publish"]) == 1
+@pytest.fixture
+def here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repo folder to run `job` in, with a dev environment that writes Parquet tables."""
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "contoso-jobs"\n', encoding="utf-8")
+    (tmp_path / "environments.toml").write_text(ENVIRONMENTS, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    for name in ("FI_ENVIRONMENT", "FI_ENVIRONMENTS", "JOB_FRAMEWORK_SNAPSHOT_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("JOB_FRAMEWORK_LOG_LEVEL", "WARNING")
+    return tmp_path
 
 
-def test_a_run_whose_params_do_not_validate_exits_nonzero(tmp_path: Path) -> None:
-    (tmp_path / "bad.json").write_text('{"include_closed_acounts": true}', encoding="utf-8")
-    assert main([*RUN[:3], str(tmp_path / "bad.json"), *RUN[4:]]) == 1
+def test_docs_print_to_stdout_alone(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["docs"]) == 0
+    assert capsys.readouterr().out.split() == docs.pages()
+    assert main(["docs", "agent-guide"]) == 0
+    printed = capsys.readouterr()
+    assert printed.out == docs.read("agent-guide")
+    assert printed.err == ""
+    del here
 
 
-def test_describe_prints_the_contract_as_json(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["describe", "etl_framework.example.job"]) == 0
-    described = json.loads(capsys.readouterr().out)
-    assert described["outputs"]["positions"] | {"columns": []} == {
-        "kind": "table",
-        "database": "warehouse",
-        "table": "daily_positions",
-        "write": "ReplaceWhere",
-        "key": ["trade_date", "account_id", "security_id"],
-        "columns": [],
-    }
-    assert described["inputs"]["accounts"]["empty"] == "fail"
+def test_run_on_the_fixture_then_publish_to_dev_tables(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["run", EXAMPLE, "--fixture"]) == 0
+    assert "checked (exit 0)" in capsys.readouterr().out
+    assert main(["run", EXAMPLE, "--fixture", "--publish"]) == 0
+    assert (here / "warehouse" / "daily_positions.parquet").exists()
+    assert (here / "warehouse" / "job_publishes.parquet").exists()
 
 
-def test_the_ledger_ddl_prints_without_a_job(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["ddl", "--ledger", "etl.publishes", "--dialect", "mssql"]) == 0
-    assert capsys.readouterr().out.startswith("CREATE TABLE etl.publishes (")
+def test_runs_show_diff_replay_and_regress(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    main(["run", EXAMPLE, "--fixture", "--publish"])
+    main(["run", EXAMPLE, "--fixture", "--param", "include_closed_accounts=true", "--publish"])
+    capsys.readouterr()
+    assert main(["runs", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [record["status"] for record in listed] == ["published", "published"]
+    assert main(["show", "latest", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == listed[0]["run_id"]
+    assert main(["diff", "prev", "latest"]) == 5
+    assert "1 added" in capsys.readouterr().out
+    assert main(["replay", "latest"]) == 0
+    assert main(["regress", EXAMPLE, "--last", "2"]) == 0
+    assert "2 replayed, 0 changed" in capsys.readouterr().out
+    assert len(list((here / "snapshots").rglob("run.json"))) == 3  # two runs and a replay; regress saves nothing
 
 
-def test_an_unknown_job_exits_nonzero() -> None:
-    assert main(["describe", "no_such_job"]) == 1
+def test_a_run_from_a_saved_run_is_refused_in_prod(here: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    main(["run", EXAMPLE, "--fixture"])
+    monkeypatch.setenv("FI_ENVIRONMENT", "prod")
+    monkeypatch.setenv("JOB_FRAMEWORK_SNAPSHOT_ROOT", str(here / "snapshots"))
+    assert main(["run", EXAMPLE, "--from-run", "latest"]) == 1
+
+
+def test_a_publish_to_an_undefined_destination_exits_1(here: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FI_ENVIRONMENT", "prod")
+    monkeypatch.setenv("JOB_FRAMEWORK_SNAPSHOT_ROOT", str(here / "snapshots"))
+    assert main(["run", EXAMPLE, "--fixture", "--publish"]) == 1
+
+
+def test_a_bad_param_is_a_usage_error(here: Path) -> None:
+    assert main(["run", EXAMPLE, "--fixture", "--param", "nothing"]) == 2
+    del here
+
+
+def test_doctor_lists_what_is_missing(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["doctor", EXAMPLE]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL  environment" in out
+    assert "ok    sql trades" in out
+    del here
+
+
+def test_manifest_and_ddl(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["manifest", EXAMPLE]) == 0
+    found = load_manifest(capsys.readouterr().out)
+    entry = found.jobs[0]
+    assert (found.framework, entry.partitioning, entry.date_arg) == ("job-framework", "daily", "--as-of")
+    assert "--params" in entry.args
+    assert "JOB_FRAMEWORK_SNAPSHOT_ROOT" in entry.required_env_vars
+    assert main(["ddl", EXAMPLE, "--dialect", "mssql"]) == 0
+    assert "CREATE TABLE daily_positions" in capsys.readouterr().out
+    assert main(["ddl", "--ledger", "dbo.job_publishes", "--dialect", "oracle"]) == 0
+    assert "framework_version VARCHAR2(50 CHAR) NOT NULL" in capsys.readouterr().out
+    del here
+
+
+def test_new_repo_and_job(here: Path) -> None:
+    assert main(["new", "repo", "contoso-jobs", "prices", "--no-install", "--framework-path", str(Path(__file__).parents[1])]) == 0
+    repo = here / "contoso-jobs"
+    assert len((repo / "AGENTS.md").read_text(encoding="utf-8").splitlines()) <= 12
+    assert "uv run job docs agent-guide" in (repo / "AGENTS.md").read_text(encoding="utf-8")
+    assert len((repo / ".env.example").read_text(encoding="utf-8").splitlines()) == 5
+    assert len((repo / "jobs" / "prices" / "job.py").read_text(encoding="utf-8").splitlines()) <= 45
+    environments = tomllib.loads((repo / "environments.toml").read_text(encoding="utf-8"))["environments"]
+    assert environments["dev"]["destinations"]["warehouse"]["kind"] == "parquet-table"
+    pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["entry-points"]["job_framework.jobs"] == {"prices": "jobs.prices.job"}
+    assert "job_framework.templates" not in (repo / "jobs" / "prices" / "tests" / "test_job.py").read_text(encoding="utf-8")
+    (here / "pyproject.toml").unlink()
+    with pytest.MonkeyPatch.context() as patched:
+        patched.chdir(repo)
+        assert main(["new", "job", "positions", "--template", "full", "--no-install"]) == 0
+    assert (repo / "jobs" / "positions" / "sql" / "trades.sql").exists()
+    assert "positions" in tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))["project"]["entry-points"]["job_framework.jobs"]

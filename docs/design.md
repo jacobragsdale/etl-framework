@@ -6,6 +6,10 @@ pure and every run replays. It was designed on 2026-11-06 and built as 0.1.0 the
 in `src/etl_framework/docs/`, describe the result; this page records the initial 0.1.0 decisions and their reasons.
 
 > [!NOTE]
+> 0.2.0 renamed etl-framework to job-framework and moved its plumbing (rows, the loader, drivers, storage, logs,
+> environments, diffs) into `fi-core`, and its contract (exit codes, status, the manifest) into `fi-job-contract`.
+> `job docs how-a-run-works` describes the result.
+>
 > Later architecture decisions superseded several 0.1.0 choices below: frames moved from Polars to Arrow-backed Pandas
 > in [ADR 0001](adr/0001-pandas-with-arrow-backed-columns.md), and firm-wide Airflow 3 Asset orchestration, `Meta`,
 > structured exit codes (`0/1/2/3/4`), built-in Slack/Email alerting, `environments.toml`, non-SQL sinks, and

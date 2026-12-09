@@ -11,19 +11,19 @@ repos:
       - id: detect-private-key
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.4
+    rev: v0.17.6
     hooks:
       - id: ruff-check
         args: [--fix]
       - id: ruff-format
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.13.7   # keep in sync with the uv version the repo is built with
+    rev: 0.13.13   # keep in sync with the uv version the repo is built with
     hooks:
       - id: uv-lock   # fails the commit if pyproject.toml changed without uv.lock
 
   - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: v0.0.99   # keep in sync with the pinned ty dev dependency
+    rev: v1.3.0   # keep in sync with the pinned ty dev dependency
     hooks:
       - id: ty
 

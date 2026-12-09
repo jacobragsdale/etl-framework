@@ -1,0 +1,168 @@
+"""Publishing a run's writes, in this order: each table destination (SQL Server, Oracle, or a dev `parquet-table`) in
+one transaction, in the order its outputs are declared, then each file and HTTP output in the order declared, so the
+least reversible goes last. The first failure stops the rest; what committed stays committed, and `job resume`
+publishes the rest from the run's snapshot, the same rows, not a fresh extract.
+
+In a table destination, each table and the ledger are written through the one `fi_core.data.table.Writer`, and commit
+together. Inside the transaction each table is described again and checked against its row and the rows about to be
+written; an `Append()` refuses an interval the ledger says it already holds, unless the run says `again`; and a run the
+ledger already holds is not written twice."""
+
+import logging
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from datetime import datetime
+
+from fi_core.data import Destination, Row, Table, Within, check_table, check_values, columns
+from fi_core.environments import NoopDestination
+from fi_core.errors import InvalidData, RunError
+from fi_core.files import ParquetDestination
+from fi_core.logs import timed
+from fi_job_contract.exit_codes import EXIT_ERROR
+
+from job_framework import ledger
+from job_framework.changes import Writes, date_bounds
+from job_framework.interval import Interval
+from job_framework.outputs import FileSink, Output, TableOutput
+from job_framework.snapshots import PublishRecord
+
+log = logging.getLogger(__name__)
+
+type Opener = Callable[[str], AbstractContextManager[object]]
+"""Opens a destination by name, as `fi_core.environments.open_destination` does."""
+
+
+class PublishRefusedError(InvalidData):
+    """A publish the destination or the ledger says would be wrong: a table that drifted, rows that no longer fit, or a
+    second append of an interval. Exit 5: rerunning will not help."""
+
+
+@dataclass(frozen=True)
+class Publication:
+    run_id: str
+    job: str
+    interval: Interval | None
+    version: str
+    clock: Callable[[], datetime]
+    again: bool = False
+    """Append an interval the ledger says is published already."""
+    ledger_name: Callable[[str], str] = lambda _destination: ledger.LEDGER
+
+    @property
+    def partition(self) -> str:
+        return self.interval.partition if self.interval is not None else self.run_id
+
+
+def keys(outputs: Mapping[str, Output]) -> list[str]:
+    """The publishes a run makes, in order: each table destination, then `file:NAME` and `http:NAME` for each sink."""
+    tables = list(dict.fromkeys(output.destination for output in outputs.values() if isinstance(output, TableOutput)))
+    return tables + [f"{'file' if isinstance(output, FileSink) else 'http'}:{name}" for name, output in outputs.items() if not isinstance(output, TableOutput)]
+
+
+def publish(
+    publication: Publication, outputs: Mapping[str, Output], writes: Mapping[str, Writes], open_destination: Opener, *, existing: Mapping[str, PublishRecord] | None = None
+) -> dict[str, PublishRecord]:
+    """Each publish's outcome, in order, from where `existing` (a resumed run's) left off; the first failure ends it."""
+    from job_framework import sinks  # noqa: PLC0415 -- httpx and the file writers load only for a run that publishes to them
+
+    records: dict[str, PublishRecord] = dict(existing or {})
+    for key in keys(outputs):
+        if key in records and records[key].status in {"committed", "skipped"}:
+            continue
+        kind, _, name = key.partition(":")
+        if not name:
+            chosen = {output_name: output for output_name, output in outputs.items() if isinstance(output, TableOutput) and output.destination == key}
+            records[key] = _guarded(publication, key, lambda chosen=chosen, key=key: _publish_tables(publication, key, chosen, writes, open_destination))
+        elif kind == "file":
+            output = outputs[name]
+            records[key] = _guarded(publication, key, lambda output=output, name=name: sinks.publish_file(publication, name, output, writes[name], open_destination))  # ty: ignore[invalid-argument-type] -- a file key names a FileSink
+        else:
+            output = outputs[name]
+            records[key] = _guarded(publication, key, lambda output=output, name=name: sinks.publish_http(publication, name, output, writes[name], open_destination))  # ty: ignore[invalid-argument-type] -- an http key names an HttpSink
+        if records[key].status not in {"committed", "skipped"}:
+            break
+    return records
+
+
+def _guarded(publication: Publication, key: str, attempt: Callable[[], PublishRecord]) -> PublishRecord:
+    try:
+        return attempt()
+    except Exception as error:
+        log.exception("could not publish %s; nothing of it is committed", key)
+        return failed(publication, error)
+
+
+def failed(publication: Publication, error: BaseException, *, status: str = "failed") -> PublishRecord:
+    code = error.exit_code if isinstance(error, RunError) else EXIT_ERROR
+    kind = {3: "not_ready", 4: "unavailable", 5: "invalid_data"}.get(code, "error")
+    return PublishRecord(status="partial" if status == "partial" else "failed", at=publication.clock(), error=f"{type(error).__name__}: {error}", exit_code=code, failure_kind=kind)
+
+
+def _publish_tables(publication: Publication, destination: str, outputs: Mapping[str, TableOutput], writes: Mapping[str, Writes], open_destination: Opener) -> PublishRecord:
+    with open_destination(destination) as opened, timed(log, "published", destination=destination, outputs=list(outputs)) as logged:
+        if isinstance(opened, NoopDestination):
+            log.info("skipped: the environment names it noop", extra={"destination": destination})
+            return PublishRecord(status="skipped", at=publication.clock())
+        if not hasattr(opened, "writing"):
+            msg = f"destination {destination} is a {type(opened).__name__}, which holds no tables: a Table writes to mssql, oracle or parquet-table"
+            raise RunError(msg)
+        counts = _write(publication, destination, opened, outputs, writes)  # ty: ignore[invalid-argument-type] -- it has `writing`, so it is a Destination
+        logged["counts"] = counts
+    return PublishRecord(status="committed", at=publication.clock(), counts=counts)
+
+
+def _write(publication: Publication, destination: str, opened: Destination, outputs: Mapping[str, TableOutput], writes: Mapping[str, Writes]) -> dict[str, dict[str, int]]:
+    counts: dict[str, dict[str, int]] = {}
+    entries: list[ledger.Entry] = []
+    with opened.writing() as writer:
+        book = writer.table(publication.ledger_name(destination), ledger.LedgerRow, ledger.KEY)
+        if ledger.published(book, publication.run_id):
+            log.info("already published", extra={"destination": destination})
+            return {}
+        for name, output in outputs.items():
+            table = writer.table(output.table, output.row, output.key)
+            check_destination(output, table, writes[name], missing_ok=isinstance(opened, ParquetDestination))
+            if not writes[name].rerun_safe and not publication.again and (runs := ledger.overlapping(book, publication.job, name, publication.interval)):
+                scope = f"an interval that overlaps {publication.interval}" if publication.interval is not None else "it"
+                msg = f"{name} appends, and runs {', '.join(runs)} already published {scope}: pass --again to insert its rows a second time"
+                raise PublishRefusedError(msg)
+            found = apply(table, output.row, writes[name])
+            counts[name] = vars(found)
+            entries.append(ledger.Entry(publication.run_id, publication.job, name, output.table, publication.interval, writes[name].rerun_safe, found, publication.clock(), publication.version))
+        ledger.record(book, entries)
+        writer.commit()
+    return counts
+
+
+def check_destination(output: TableOutput, table: Table, writes: Writes | None, *, missing_ok: bool) -> None:
+    """Refuse a table that is not there, or has drifted from its row, or cannot hold the rows about to be written."""
+    spec = table.describe()
+    if spec is None:
+        if missing_ok:
+            return
+        msg = f"{output.table} does not exist in {output.destination}: `job ddl` prints a CREATE TABLE for it"
+        raise PublishRefusedError(msg)
+    reasons = check_table(output.row, spec)
+    if writes is not None:
+        reasons += [reason for data in writes.tables().values() for reason in check_values(output.row, spec, data)]
+    if reasons:
+        raise PublishRefusedError(f"{output.table} in {output.destination} cannot take {output.row.__name__}:\n" + "\n".join(f"  - {reason}" for reason in dict.fromkeys(reasons)))
+
+
+def apply(table: Table, row: type[Row], writes: Writes) -> ledger.Counts:
+    deleted = upserted = inserted_new = inserted = 0
+    if (removal := writes.delete) is not None:
+        within = None
+        if removal.within is not None:
+            kind = next(column.kind for column in columns(row) if column.name == removal.within.column)
+            start, end = date_bounds(removal.within) if kind == "date" else (removal.within.start, removal.within.end)
+            within = Within(removal.within.column, start, end)
+        deleted = table.delete(within=within, matching=removal.matching)
+    if writes.upsert is not None and writes.upsert.num_rows:
+        upserted = table.upsert(writes.upsert)
+    if writes.insert_new is not None and writes.insert_new.num_rows:
+        inserted_new = table.insert_new(writes.insert_new)
+    if writes.insert is not None and writes.insert.num_rows:
+        inserted = table.insert(writes.insert)
+    return ledger.Counts(deleted, upserted, inserted_new, inserted)

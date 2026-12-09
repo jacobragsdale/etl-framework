@@ -1,4 +1,4 @@
-# ETL framework
+# batch framework
 
 The language of a framework that runs batch data jobs: it loads typed inputs, calls a job's pure logic, and writes
 typed outputs. This page defines the words; it holds no design decisions.

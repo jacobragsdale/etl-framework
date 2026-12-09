@@ -1,56 +1,54 @@
 [project]
-name = "etl-framework"
-version = "0.1.0"
-description = "The run loop that ETL jobs share: typed inputs and outputs, a pure transform, checks before any write, all-or-nothing publishing to SQL Server and Oracle, and snapshots that replay"
+name = "job-framework"
+version = "0.2.0"
+description = "The run loop batch jobs share: typed inputs and outputs, a pure transform, checks before any write, transactional publishing with a ledger, and snapshots that replay"
 readme = "README.md"
 authors = [{ name = "Jacob Ragsdale", email = "jacobragsdale@pm.me" }]
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
-    "fi-job-contract>=0.3.0",
-    "grimp>=3.19",
-    "httpx>=0.28.1",
-    "mssql-python>=1.18.0",
-    "numpy>=2.5.4",
-    "openpyxl>=3.1.5",
-    "oracledb>=26.1.0",
-    "pandas>=3.0.6",
+    "fi-core[all]>=0.1.0",
+    "fi-job-contract>=0.3.1",
+    "pandas>=3.1.2",
     "pyarrow>=26.0.1",
-    "pydantic>=2.14.3",
+    "grimp>=3.20",
+    "httpx>=0.29.0",
+    "pydantic>=2.14.4",
     "pydantic-settings>=2.16.2",
     "python-dotenv>=1.2.1",
-    "tzdata>=2025.2; sys_platform == 'win32'",  # zoneinfo has no time zone database of its own on Windows
 ]
 
 [project.scripts]
-etl = "etl_framework.cli:main"
+job = "job_framework.cli:main"
 
 [build-system]
-requires = ["uv_build>=0.13.6,<0.14"]
+requires = ["uv_build>=0.13.13,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "etl_framework"
+module-name = "job_framework"
 
 [tool.uv.sources]
-# PORT: replace this GitHub source with the internal package index once fi-job-contract is published there.
-fi-job-contract = { git = "https://github.com/jacobragsdale/fi-job-contract.git", tag = "v0.3.0" }
+# PORT: replace these path sources with the internal package index (or the GitHub tags fi-core v0.1.0 and
+# fi-job-contract v0.3.1) once they are published there.
+fi-core = { path = "../fi-core", editable = true }
+fi-job-contract = { path = "../fi-job-contract", editable = true }
 
 [dependency-groups]
 dev = [
-    "import-linter>=2.16",
+    "import-linter>=2.17",
     "pandas-stubs>=3.0.5.260914",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "pytest-randomly>=5.0.0",
-    "ruff==0.17.4",
-    "ty==0.0.99",
+    "ruff==0.17.6",
+    "ty==1.3.0",
 ]
 
 [tool.ruff]
 line-length = 200
-required-version = ">=0.17.4"
+required-version = ">=0.17.6"
 force-exclude = true
 show-fixes = true
 unsafe-fixes = false
@@ -71,19 +69,15 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 # pytest's assert is its API, and a test compares against literal expected values. tests/ is not a package, and a
-# naive datetime in a test stands for a database's value, in its column's zone.
-"**/tests/**" = ["S101", "PLR2004", "INP001", "DTZ001"]
-# The integration tier builds SQL around the scratch tables each test makes and names.
-"tests/integration/**" = ["S101", "PLR2004", "INP001", "DTZ001", "S608"]
+# naive datetime in a test stands for a database's value, in its column's zone. A job's hooks share their
+# signatures, so a test's transform or check may leave an argument unused.
+"**/tests/**" = ["S101", "PLR2004", "INP001", "DTZ001", "ARG001", "ARG005"]
 "**/test_*.py" = ["S101", "PLR2004"]
 "**/conftest.py" = ["S101", "PLR2004"]
-# A job's hooks share their signatures, so a hook may leave an argument unused.
-"src/etl_framework/example/job.py" = ["ARG001"]
-# Statements name tables and columns, which the row and table patterns restrict to letters, digits, underscores and $,
-# so they can only be built as strings; every value is bound. The rule cannot tell an identifier from a value.
-"src/etl_framework/databases/*.py" = ["S608"]
-# A job repo's files, which the generator copies; they are not part of this package.
-"src/etl_framework/templates/**" = ["INP001"]
+# A job repo's files, which the generator copies; they are not part of this package. Their imports are sorted as a
+# job repo sorts them, where job_framework is third-party and `jobs` first-party.
+"src/job_framework/templates/**" = ["INP001", "I001"]
+"src/job_framework/example/**" = ["I001"]
 
 [tool.ruff.lint.isort]
 split-on-trailing-comma = false  # Do not preserve comma-forced import line breaks.
@@ -110,22 +104,19 @@ strict-equality-semantics = true  # Do not narrow from ==, in, or match value pa
 error-on-warning = true
 
 [tool.pytest.ini_options]
-addopts = "-ra --strict-markers --strict-config --import-mode=importlib -m 'not integration' --ignore=src/etl_framework/templates"  # templates are a job repo's files
-testpaths = ["tests", "src/etl_framework/example"]
-pythonpath = ["tests"]  # test modules share `conftest` builders
+addopts = "-ra --strict-markers --strict-config --import-mode=importlib --ignore=src/job_framework/templates/repo"  # a job repo's files, not this one's
+testpaths = ["tests", "src/job_framework/example", "src/job_framework/templates/lean"]
+pythonpath = ["tests"]  # test modules share `builders`
 xfail_strict = true  # An xfail that starts passing is a failure, not a silent pass.
 filterwarnings = [
     "error",  # A warning is a defect until someone decides otherwise.
     # Add narrow, dated `ignore::` entries with a reason for third-party
     # deprecations you do not control. Never widen this back to "default".
 ]
-markers = [
-    "integration: needs a real SQL Server or Oracle (see tests/integration/README.md); excluded from the default run",
-]
 
 [tool.coverage.run]
 branch = true  # Statement coverage hides the untaken half of every condition.
-source = ["src/etl_framework"]
+source = ["src/job_framework"]
 
 [tool.coverage.report]
 show_missing = true
@@ -134,25 +125,26 @@ exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError", "@overload"]
 # Deliberately no fail_under: coverage is a diagnostic here, not a CI gate.
 
 [tool.importlinter]
-root_package = "etl_framework"
-include_external_packages = true  # so a contract can forbid a database driver
+root_packages = ["job_framework", "fi_core"]
+include_external_packages = true  # so a contract can forbid a database driver or an HTTP client
 exclude_type_checking_imports = true
 
 [[tool.importlinter.contracts]]
 name = "Job code and the checks it runs through do no I/O: the run loop loads, saves and publishes"
 type = "forbidden"
 source_modules = [
-    "etl_framework._arrow", "etl_framework.rows", "etl_framework.params", "etl_framework.inputs", "etl_framework.outputs",
-    "etl_framework.interval", "etl_framework.errors", "etl_framework.meta", "etl_framework.changes", "etl_framework.destination",
-    "etl_framework.diff", "etl_framework.ddl", "etl_framework.job", "etl_framework.example.job", "etl_framework.example.rows",
+    "job_framework.params", "job_framework.interval", "job_framework.inputs", "job_framework.outputs",
+    "job_framework.changes", "job_framework.ledger", "job_framework.contract", "job_framework.ddl",
+    "job_framework.version", "job_framework.example.job", "job_framework.templates.lean.job",
 ]
 forbidden_modules = [
-    "etl_framework.alerts", "etl_framework.environments", "etl_framework.loader", "etl_framework.manifest",
-    "etl_framework.publish", "etl_framework.runs", "etl_framework.sinks", "etl_framework.snapshots",
-    "etl_framework.sources", "etl_framework.storage", "etl_framework.settings", "etl_framework.api",
-    "etl_framework.cli", "etl_framework.new", "etl_framework.sync", "etl_framework.testing",
-    "mssql_python", "oracledb", "httpx",
+    "job_framework.alerts", "job_framework.api", "job_framework.cli", "job_framework.docs", "job_framework.doctor",
+    "job_framework.manifest", "job_framework.new", "job_framework.publish", "job_framework.runs",
+    "job_framework.runtime", "job_framework.sinks", "job_framework.snapshots", "job_framework.testing",
+    "fi_core.data.loader", "fi_core.data.layers", "fi_core.storage", "fi_core.files", "fi_core.http", "fi_core.drivers",
+    "fi_core.environments", "fi_core.logs", "fi_core.manifest", "fi_core.testing",
+    "mssql_python", "oracledb", "httpx", "openpyxl",
 ]
 ignore_imports = [
-    "etl_framework -> etl_framework.api",  # `etl.run` and `etl.replay` load on first use, which job code never makes
+    "job_framework -> job_framework.api",  # `jf.run` and `jf.replay` load on first use, which job code never makes
 ]

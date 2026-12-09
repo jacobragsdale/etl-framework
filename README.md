@@ -1,78 +1,82 @@
-# etl-framework
+# job-framework
 
-The run loop that firm-wide Python ETL jobs share. A job is a folder of plain Python whose `job.py` declares its
-operational contract (`Meta`), what it reads, what it writes and how, and transforms Arrow-backed pandas frames in a
-pure function. etl-framework runs everything else the same way for every job: reading from SQL Server, Oracle, HTTP
-APIs, files, and pluggable `environments.toml` adapters; checking every output against its row and destination;
-saving a snapshot that replays; publishing SQL tables in one transaction with a ledger or writing atomic `FileSink`
-and idempotent `HttpSink` outputs; emitting structured exit codes and Slack/Email alerts; and exporting a
-deterministic `jobs-manifest.json` for Airflow 3 and Kustomize. Jobs live in their own repos and run in a container.
+The run loop batch jobs share. A job declares what it reads and writes, and transforms one into the other in a pure
+pandas function; the framework loads, checks, snapshots and publishes the same way for every job:
+
+- **Checks before any write.** Destination tables are checked against their rows before anything loads, outputs are
+  conformed and checked after the transform, and nothing is written unless every check passed.
+- **One transaction per destination**, with a ledger row written in it, so `job resume` finishes a failed publish
+  without writing anything twice, and a rerun of a day replaces it.
+- **Snapshots that replay.** Every run saves its inputs as loaded; `job replay` runs today's code on them and diffs the
+  writes, and `job regress` does it for a job's recent runs.
+- **A laptop is enough.** `job run JOB --fixture --publish` runs on the job's fixture and writes Parquet tables in dev,
+  with no database and no Docker.
+
+It is built on `fi-core` (rows, datasets, the loader, drivers, files, HTTP, storage, logs, environments) and
+`fi-job-contract` (exit codes, termination status, the manifest, alert formatting), and adds the batch shape:
+intervals, write modes and their change plan, the ledger, file and HTTP sinks, snapshots, and the `job` command.
+
+## A job
 
 ```python
-Meta = etl.Meta(
-    owner=etl.Owner(team="Fixed Income Quant", primary="jacob", slack="#fi-etl-alerts"),
-    tier="standard",
-    runbook=etl.Runbook(impact="Morning optimizers lack updated daily positions."),
-    consumes=("etl://source/dbo.trades",),
-    schedule="0 6 * * 1-5",
-)
+from datetime import date
+from decimal import Decimal
+from typing import Annotated
+
+import job_framework as jf
+
+Meta = jf.Meta(owner=jf.Owner(team="Contoso Data", primary="data-oncall", email="data@contoso.com"), runbook="Reports that read daily_prices go stale.", schedule="0 6 * * 1-5")
 
 
-class Inputs(etl.Inputs):
-    trades = etl.Query(Trade, database="source", sql="sql/trades.sql", empty="allow")
-    accounts = etl.Query(Account, database="source", sql="sql/accounts.sql", empty="fail")
+class Price(jf.Row):
+    security_id: Annotated[str, jf.MaxLength(12)]
+    price_date: date
+    close: Annotated[Decimal, jf.Precision(18, 6)]
 
 
-class Outputs(etl.Outputs):
-    positions = etl.Table(DailyPosition, database="warehouse", table="daily_positions", key=("trade_date", "account_id", "security_id"), write=etl.ReplaceWhere(interval="trade_date"))
+class Inputs(jf.Inputs):
+    prices = jf.Query(Price, source="source", sql="SELECT security_id, price_date, close FROM dbo.prices WHERE price_date = %(as_of_date)s", empty="not_ready")
 
 
-def transform(inputs: Inputs, params: Params) -> Outputs: ...
+class Outputs(jf.Outputs):
+    daily_prices = jf.Table(Price, destination="warehouse", table="daily_prices", key=("security_id", "price_date"), write=jf.ReplaceWhere(date="price_date"))
+
+
+def transform(inputs: Inputs) -> Outputs:
+    return Outputs(daily_prices=inputs.prices.drop_duplicates(["security_id", "price_date"], keep="last"))
 ```
 
-## Start a job repo
-
-You need [uv](https://docs.astral.sh/uv/) and git.
+## Start
 
 ```sh
-uvx --from git+https://github.com/jacobragsdale/etl-framework@v0.1.0 etl new repo pricing-etl prices
-cd pricing-etl
-uv run pytest
+uv run --with job-framework job new repo contoso-prices prices
+cd contoso-prices
+uv run job run prices --fixture              # load from the fixture, transform, check; writes nothing
+uv run job run prices --fixture --publish    # and write dev's Parquet tables
+uv run pytest                                # the job's contract tests
 ```
 
-The repo holds one job, `jobs/prices/`, copied from the package's example: daily positions from trades. Around it are
-a README that maps each kind of change to the file it goes in, a `Dockerfile`, a `.env.example`, and the agent files
-`etl sync` keeps current. `uv run etl new job NAME` adds a job, and `uv run etl manifest` exports
-`jobs-manifest.json` for Airflow 3 and Kustomize. To take etl-framework from an internal package index instead of
-GitHub, pass `--index URL`, or set `ETL_PACKAGE_INDEX` once so every `etl new repo` uses it.
+## Docs
 
-## Documentation
+They ship with the package, so `uv run job docs PAGE` prints the ones for the installed version.
 
-The docs ship with the package, so a job repo reads the ones for the version it installed: `uv run etl docs` lists
-them and `uv run etl docs PAGE` prints one.
+| Page | For |
+|---|---|
+| `tutorial` | A first job, from `job new repo` to a dev publish |
+| `how-to` | Recipes: APIs called with a table's ids, files, HTTP outputs, write modes, reruns, deploys |
+| `reference` | Every name job code uses |
+| `operations` | Commands, settings, the environments file, snapshots, the ledger, exit codes |
+| `how-a-run-works` | The six steps of a run, and why it is shaped this way |
+| `agent-guide` | What an agent working in a job repo needs |
 
-- [Run, replay and check your first job](src/etl_framework/docs/tutorial.md): a tutorial, on the example's fixture,
-  with no database.
-- [How-to guides](src/etl_framework/docs/how-to.md): publish to a database for the first time, finish a run that
-  published partly, find out why a run failed, check a change against production runs, and write a table whose changes
-  depend on what it holds.
-- [Reference](src/etl_framework/docs/reference.md): the job contract (`Meta`, `Params`, `Inputs`, `Outputs`), Arrow-backed
-  pandas rows, write modes, non-SQL sinks, structured exit codes, `environments.toml`, alerting, commands, snapshot
-  files, the ledger and the testing API.
-- [How etl-framework is put together](src/etl_framework/docs/explanation.md): why the framework owns the loop, why
-  nothing about a table is assumed, and how reruns, the ledger and all-or-nothing publishing fit together.
-- [Platform architecture and Airflow 3 orchestration](docs/platform-and-airflow3-design.md): the Airflow 3 DAG
-  factory blueprint driven by `etl manifest`, morning-chain synergy with `trellis`, Control-M bridging on exit code 3,
-  Kustomize boundaries, Slack/Email Cloud Agent alerting, `fi-data` / `fi-datasets` convergence, and The thirty-line test.
-- [The design](docs/design.md): the v0.1 core design decisions and [ADR 0001](docs/adr/0001-pandas-with-arrow-backed-columns.md).
+[docs/design.md](docs/design.md) records the first design and [docs/platform-and-airflow3-design.md](docs/platform-and-airflow3-design.md)
+how jobs are scheduled and deployed.
 
-## Develop etl-framework
+## Developing
 
 ```sh
 uv sync
-uv run pre-commit run --all-files   # ruff, ty, the lockfile and the import contract
-uv run pytest                        # the unit tests and the example's own
-uv run pytest -m integration         # against real SQL Server and Oracle: see tests/integration/README.md
+uv run ruff check . && uv run ruff format --check . && uv run ty check && uv run lint-imports && uv run pytest
 ```
 
-[AGENTS.md](AGENTS.md) maps every module and lists the rules to keep.
+`fi-core` and `fi-job-contract` are path dependencies on sibling checkouts (see `pyproject.toml`).

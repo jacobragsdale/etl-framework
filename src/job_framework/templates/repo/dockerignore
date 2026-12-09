@@ -1,0 +1,7 @@
+.venv
+.git
+snapshots
+warehouse
+.env
+.env.*
+**/__pycache__

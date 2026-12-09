@@ -11,3 +11,4 @@ snapshots/
 .env.*
 !.env.example
 dist/
+warehouse/

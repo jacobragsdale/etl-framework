@@ -5,79 +5,45 @@ on:
     branches: [main]
   pull_request:
 
+# fi-core and fi-job-contract are path dependencies on sibling checkouts, as pyproject.toml says.
+# PORT: once both are on the internal package index, drop the sibling checkouts and the working-directory.
+defaults:
+  run:
+    working-directory: job-framework
+
 jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          path: job-framework
+      - uses: actions/checkout@v5
+        with:
+          repository: jacobragsdale/fi-core
+          ref: v0.1.0
+          path: fi-core
+      - uses: actions/checkout@v5
+        with:
+          repository: jacobragsdale/fi-job-contract
+          ref: v0.3.1
+          path: fi-job-contract
       - uses: astral-sh/setup-uv@v7
         with:
-          version: "0.13.7"
+          version: "0.13.13"
       - run: uv sync --locked
       - run: uv run pre-commit run --all-files
       - run: uv run pytest
-
-  integration:
-    runs-on: ubuntu-latest
-    services:
-      mssql:
-        image: mcr.microsoft.com/mssql/server:2022-latest
-        env:
-          ACCEPT_EULA: "Y"
-          MSSQL_SA_PASSWORD: Etl-test-1234
-        ports: ["1433:1433"]
-      oracle:
-        image: gvenzl/oracle-free:23-slim-faststart
-        env:
-          ORACLE_PASSWORD: etltest
-          APP_USER: etl
-          APP_USER_PASSWORD: etltest
-        ports: ["1521:1521"]
-        options: >-
-          --health-cmd healthcheck.sh --health-interval 10s --health-timeout 5s --health-retries 30
-    env:
-      ETL_TEST_MSSQL: Server=127.0.0.1,1433;Database=etltest;UID=sa;PWD=Etl-test-1234;Encrypt=yes;TrustServerCertificate=yes
-      ETL_TEST_ORACLE_DSN: 127.0.0.1:1521/FREEPDB1
-      ETL_TEST_ORACLE_USER: etl
-      ETL_TEST_ORACLE_PASSWORD: etltest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: "0.13.7"
-      - run: uv sync --locked
-      - name: Make the scratch SQL Server database
-        run: |
-          uv run python - <<'PY'
-          import time, mssql_python
-          for attempt in range(60):
-              try:
-                  connection = mssql_python.connect("Server=127.0.0.1,1433;Database=master;UID=sa;PWD=Etl-test-1234;Encrypt=yes;TrustServerCertificate=yes", autocommit=True)
-                  break
-              except mssql_python.Error:
-                  time.sleep(2)
-          else:
-              raise SystemExit("SQL Server did not start")
-          cursor = connection.cursor()
-          cursor.execute("IF DB_ID('etltest') IS NULL CREATE DATABASE etltest")
-          cursor.execute("ALTER DATABASE etltest SET ALLOW_SNAPSHOT_ISOLATION ON")
-          PY
-      - run: uv run pytest -m integration
-
-  generated-repo:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: "0.13.7"
-      - run: uv sync --locked
       - name: Make a job repo from this checkout, with a second job, and run its checks
         run: |
-          uv run etl new repo pricing-etl prices --dir "$RUNNER_TEMP" --framework-path .
-          cd "$RUNNER_TEMP/pricing-etl"
-          uv run etl new job rates
+          uv run job new repo contoso-jobs prices --framework-path "$PWD" --no-install
+          mv contoso-jobs "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP/contoso-jobs"
+          git init --quiet --initial-branch=main
+          uv sync
+          uv run job new job positions --template full
           uv run pytest
           uv run ruff check .
           uv run ruff format --check .
           uv run ty check
+          uv run job run prices --fixture --publish
