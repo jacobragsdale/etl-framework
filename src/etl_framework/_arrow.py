@@ -38,6 +38,11 @@ def utf8_length(array: ArrayLike) -> ArrayLike:
     return cast("ArrayLike", _fn("utf8_length", array))
 
 
+def byte_length(array: ArrayLike) -> ArrayLike:
+    """Each string's length in UTF-8 bytes."""
+    return cast("ArrayLike", _fn("binary_length", array))
+
+
 def abs_array(array: ArrayLike) -> ArrayLike:
     return cast("ArrayLike", _fn("abs", array))
 

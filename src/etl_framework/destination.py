@@ -28,7 +28,7 @@ class DestColumn:
     type: str
     """The database's own type name, upper-case, without its size: `NVARCHAR`, `NUMBER`, `TIMESTAMP`."""
     length: int | None
-    """Characters a string column holds; None when unbounded, or not a string."""
+    """What a string column holds, in its `unit`; None when unbounded, or not a string."""
     precision: int | None
     """Digits a number holds; None where the type sets them, or for Oracle's unconstrained NUMBER."""
     scale: int | None
@@ -36,6 +36,8 @@ class DestColumn:
     generated: bool
     """An identity, computed or virtual column, which the table fills."""
     defaulted: bool
+    unit: Literal["characters", "bytes"] = "characters"
+    """What `length` counts: characters, or, for Oracle's `VARCHAR2(n BYTE)` and `CHAR(n BYTE)`, UTF-8 bytes."""
 
 
 @dataclass(frozen=True)
@@ -135,9 +137,10 @@ def _value_problems(column: Column, found: DestColumn, series: pd.Series) -> lis
     match column.kind:
         case "str" if found.length is not None:
             arr = pa.array(values.array, type=pa.string())
-            longest = _number(_arrow.max_scalar(_arrow.utf8_length(arr)))
+            measure = _arrow.byte_length if found.unit == "bytes" else _arrow.utf8_length
+            longest = _number(_arrow.max_scalar(measure(arr)))
             if longest > found.length:
-                problems.append(f"values up to {longest} characters, and the column holds {found.length}")
+                problems.append(f"values up to {longest} {found.unit}, and the column holds {found.length}")
         case "int":
             arr = pa.array(values.array, type=pa.int64())
             minimum, maximum = _arrow.min_scalar(arr), _arrow.max_scalar(arr)

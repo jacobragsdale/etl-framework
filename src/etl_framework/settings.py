@@ -84,9 +84,11 @@ class MssqlSettings(Limits):
     instead, the structured `server`, `database`, `port`, `auth` (`entra`, the default without a user; `sql`;
     `integrated`), `user`, `password`, `encrypt` (`yes`, the default; `strict`; `no`), `trust_server_certificate`
     (false by default) and `options`, from which `fi_job_contract.connections` builds the string. Never both."""
-    isolation: Literal["snapshot", "read_committed"] = "snapshot"
+    isolation: Literal["snapshot", "read_committed", "none"] = "snapshot"
     """How a run's reads from this database see it: `snapshot`, all of them at one moment, which the database must
-    allow (`ALTER DATABASE ... SET ALLOW_SNAPSHOT_ISOLATION ON`); `read_committed`, each query at its own."""
+    allow (`ALTER DATABASE ... SET ALLOW_SNAPSHOT_ISOLATION ON`); `read_committed`, each query at its own; `none`, in
+    no transaction at all, which Azure Synapse's serverless SQL pool needs (its dedicated pool needs `read_committed`
+    or `none`)."""
     write: MssqlWrite | None = None
     """How a run writes, where this machine may; without it, the database is never written."""
 

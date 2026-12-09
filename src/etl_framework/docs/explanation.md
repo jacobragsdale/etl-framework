@@ -87,6 +87,8 @@ trades behind them, read at the same moment. Each database's queries run in one 
 isolation is a setting rather than a default, because the trade-off differs by database. SQL Server's snapshot
 isolation must be enabled on the database. Oracle's read-only transactions fail on a table whose definition changed in
 the seconds before, which a `TRUNCATE` of a staging table does. `read_committed` gives up the single moment for either
-problem.
+problem. Azure Synapse's serverless SQL pool has no transactions to read in at all, so `isolation = "none"` reads each
+query on its own, beginning and rolling back nothing; its dedicated SQL pool has no snapshot isolation, and takes
+`read_committed` or `none`.
 
 For what each piece is called and every option, see the [reference](reference.md).

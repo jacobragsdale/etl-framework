@@ -1,8 +1,17 @@
 """Files under a root that is a local path or a URL, read and written through `pyarrow.fs`, so the snapshot root moves
 from local disk to a mounted volume, NFS, Azure Data Lake or S3 by changing its setting alone. A write goes to
 a temporary name and is renamed into place, so a reader never sees half a file; the root's filesystem must support
-renames, as local disk, SMB and NFS mounts, and Data Lake with a hierarchical namespace do."""
+renames, as local disk, SMB and NFS mounts, and Data Lake with a hierarchical namespace do.
 
+Azure Data Lake Storage Gen2 is named by its account's full host, `abfs://container@account.dfs.core.windows.net/runs`
+(or `abfss://`): pyarrow reads `abfs://container@account/runs` as the account `container` and the path `account/runs`,
+so a host without a dot is refused. Its sign-in is pyarrow's: `?credential_kind=cli` on a desktop, which signs in as
+`az login` did, and `?credential_kind=workload_identity` in an AKS pod; name one of those rather than leave pyarrow's
+default chain, which on an Azure-hosted desktop, as a Citrix VDI, asks the VM's managed identity first. The URL's query
+never appears in a location, a log or a message, since it may hold a secret. A container's root is never created: a
+role scoped to the container cannot, so it must exist."""
+
+import logging
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -10,11 +19,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
 from etl_framework.rows import from_arrow_table, to_arrow_table
 
+log = logging.getLogger(__name__)
 PARQUET_COMPRESSION = "zstd"
 PARQUET_COMPRESSION_LEVEL = 3
 """Zstandard at level 3: smaller files than Snappy, pyarrow's default, for about the same write time."""
@@ -24,16 +35,19 @@ PARQUET_COMPRESSION_LEVEL = 3
 class Root:
     fs: pafs.FileSystem
     path: str  # the root inside `fs`, `/`-separated, without a trailing `/`
-    location: str  # as configured, for messages
+    location: str  # as configured, without a URL's query, for messages
 
     @classmethod
     def at(cls, location: str | Path) -> Root:
-        """A path, relative to the working directory or absolute, or a URL such as `abfs://container@account/runs`."""
-        if "://" in str(location):
-            fs, path = pafs.FileSystem.from_uri(str(location))
-        else:  # pyarrow takes absolute paths only, with `/` on Windows too
-            fs, path = pafs.LocalFileSystem(), Path(location).resolve().as_posix()
-        return cls(fs, path.rstrip("/"), str(location))
+        """A path, relative to the working directory or absolute, or a URL such as
+        `abfs://container@account.dfs.core.windows.net/runs?credential_kind=cli`."""
+        text = str(location)
+        if "://" in text:
+            _check_azure(text)
+            fs, path = pafs.FileSystem.from_uri(text)
+            return cls(fs, path.rstrip("/"), text.split("?", 1)[0])
+        # pyarrow takes absolute paths only, with `/` on Windows too
+        return cls(pafs.LocalFileSystem(), Path(location).resolve().as_posix().rstrip("/"), text)
 
     def __truediv__(self, name: str) -> Root:
         return Root(self.fs, f"{self.path}/{name}", f"{self.location.rstrip('/')}/{name}")
@@ -77,6 +91,12 @@ class Root:
             pq.write_table(to_arrow_table(frame), temporary.path, filesystem=self.fs, compression=PARQUET_COMPRESSION, compression_level=PARQUET_COMPRESSION_LEVEL)
 
     def make_dir(self) -> None:
+        if _is_azure(self.fs) and "/" not in self.path.strip("/"):
+            # a container's root: creating it asks to create the container, which a role scoped to it may not do
+            if not self.exists():
+                msg = f"{self.location}: the container is not there, and etl-framework never creates one: create it, or correct the URL"
+                raise FileNotFoundError(msg)
+            return
         self.fs.create_dir(self.path, recursive=True)
 
     def delete_dir(self) -> None:
@@ -93,8 +113,41 @@ def _replacing(target: Root) -> Generator[Root]:
     target.parent.make_dir()
     try:
         yield temporary
+        try:
+            temporary.move_to(target)
+        except pa.ArrowNotImplementedError as error:  # as on a Data Lake account without the hierarchical namespace
+            msg = (
+                f"could not rename {temporary.location} onto {target.location}: an atomic write renames into place, which Azure Data Lake"
+                " supports only with the hierarchical namespace: use an ADLS Gen2 account with it on"
+            )
+            raise OSError(msg) from error
     except BaseException:
-        if temporary.exists():
-            temporary.fs.delete_file(temporary.path)
+        try:
+            if temporary.exists():
+                temporary.fs.delete_file(temporary.path)
+        except Exception:  # logged: the error that ended the write is the one to raise
+            log.warning("could not delete the temporary file %s", temporary.location, exc_info=True)
         raise
-    temporary.move_to(target)
+
+
+_AZURE_SCHEMES = ("abfs://", "abfss://")
+
+
+def _check_azure(url: str) -> None:
+    """Refuse an Azure Data Lake URL whose host is not the account's full host, which pyarrow would read backwards."""
+    if not url.lower().startswith(_AZURE_SCHEMES):
+        return
+    authority = url.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0]
+    host = authority.rpartition("@")[2]
+    if "." not in host and ":" not in host:
+        scheme = url.split("://", 1)[0]
+        msg = (
+            f"{scheme}:// URL with the host {host!r}: name the account by its full host, as {scheme}://CONTAINER@ACCOUNT.dfs.core.windows.net/PATH,"
+            " since pyarrow reads a host without a dot as a container, and what comes before the @ as the account"
+        )
+        raise ValueError(msg)
+
+
+def _is_azure(fs: pafs.FileSystem) -> bool:
+    azure = getattr(pafs, "AzureFileSystem", None)
+    return azure is not None and isinstance(fs, azure)
