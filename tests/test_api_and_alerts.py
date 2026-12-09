@@ -16,8 +16,9 @@ def test_jf_run_runs_a_job_on_its_fixture(tmp_path: Path, monkeypatch: pytest.Mo
     result = jf.run(example, fixture=True, params={"include_closed_accounts": True})
     assert result.ok
     assert result.record.outputs["positions"].rows["insert"] == 4
-    replayed = jf.replay(example)
-    assert replayed.same
+    with pytest.raises(LookupError, match="no latest run"):
+        jf.replay(example)  # a fixture run is a what-if, never latest
+    assert jf.replay(example, result.record.run_id).same
 
 
 def test_a_failed_run_alerts_slack(tmp_path: Path) -> None:
@@ -27,7 +28,7 @@ def test_a_failed_run_alerts_slack(tmp_path: Path) -> None:
     job = price_job(tmp_path, transform=broken)
     record = harness(tmp_path).run(job).record
     payload = alert(job, record)
-    assert (payload.event, payload.exit_code, payload.recover_cmd) == ("failure", 1, f"job replay {record.run_id}")
+    assert (payload.event, payload.exit_code, payload.recover_cmd) == ("failure", 1, None)  # a replay recovers nothing
     posted: list[httpx.Request] = []
     client = httpx.Client(transport=httpx.MockTransport(lambda request: posted.append(request) or httpx.Response(200)))
     notifier = SlackNotifier.configured({"slack_webhook_url": "https://hooks.contoso.com/T1"})

@@ -12,10 +12,16 @@ line and `job_framework.api` share. Every run takes the same steps, each of whic
 6. Publish, if asked and nothing gave a reason not to (exit 6 when some destinations committed and one failed).
 
 `fi_job_contract.TerminationTracker` writes the run's phase as it goes, `started`, `loaded`, `publishing`, `done`,
-whatever ends it; once publishing has begun it never reports that nothing was written."""
+whatever ends it; once publishing has begun it never reports that nothing was written. Its `recover_cmd` is set while
+`job resume` can finish the run's publish, and only then.
+
+One process publishes a run at a time: `job run --publish` and `job resume` hold `publish.lock` in the run's folder.
+A process that dies without unwinding (SIGKILL, out of memory) leaves it, for a person to delete once that process is
+gone and the destinations are checked."""
 
 import json
 import logging
+import os
 import traceback
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -28,13 +34,14 @@ import pyarrow as pa
 from fi_core import environments
 from fi_core.data import Dataset, Http, conform, frame
 from fi_core.data.layers import FolderLayer, Layer, Patches, SnapshotLayer, answering
-from fi_core.data.loader import Loaded, Loader, load_all
+from fi_core.data.loader import Loader, load_all
+from fi_core.data.shadow import ShadowReport
 from fi_core.diff import FrameDiff, diff_frames
 from fi_core.environments import FILE
 from fi_core.errors import InvalidData, NotReady, RunError
 from fi_core.files import FileSource
-from fi_core.logs import bind, timed, utc_now
-from fi_core.storage import Root
+from fi_core.logs import bind, failure, timed, utc_now
+from fi_core.storage import Root, held
 from fi_job_contract.exit_codes import EXIT_CODE_TO_OUTCOME, EXIT_ERROR, EXIT_INVALID_DATA, EXIT_NOT_READY, EXIT_OK, EXIT_PARTIAL_PUBLISH
 from fi_job_contract.status import TerminationTracker
 from pydantic import ValidationError
@@ -47,10 +54,12 @@ from job_framework.interval import AS_OF_DATE, Interval
 from job_framework.outputs import FileSink, HttpSink, Output, TableOutput
 from job_framework.params import Params
 from job_framework.runtime import ledger_name
-from job_framework.snapshots import InputRecord, PublishRecord, RunRecord, Snapshot, SnapshotMode, Status
+from job_framework.snapshots import PublishRecord, RunRecord, Snapshot, SnapshotMode, Status
 from job_framework.version import FRAMEWORK, VERSION
 
 log = logging.getLogger(__name__)
+PUBLISH_LOCK = "publish.lock"
+"""In a run's folder while a process publishes it."""
 
 
 @dataclass(frozen=True)
@@ -101,10 +110,13 @@ class Runtime:
             raise RunError(msg)
         return environments.open_destination(self.environment, name, environ=self.environ)
 
-    def defines(self, name: str) -> bool:
+    def unopenable(self, destination: str) -> list[str]:
+        """Every reason `destination` cannot open here, found without opening it."""
         if self.open_destination is not None:
-            return True
-        return self.environment is not None and (name in self.environment.destinations or name in self.environment.sources)
+            return []
+        if self.environment is None:
+            return [f"destination {destination!r} needs an environment: set FI_ENVIRONMENT, and define it in the environments file"]
+        return environments.preflight(self.environment, destinations=[destination], environ=self.environ)
 
 
 @dataclass(frozen=True)
@@ -172,8 +184,8 @@ def run(job: Job, request: Request, runtime: Runtime) -> Result:
         result = _run(job, request, runtime, base, tracker)
     except _Stop as stop:
         result = _finish(stop.record, runtime, None, {}, {}, request.snapshot_mode)
-    except Exception as error:
-        log.exception("the run failed")
+    except Exception as error:  # noqa: BLE001 -- failure() logs it, with its traceback where it is a bug
+        failure(log, "the run failed", error)
         record = base.model_copy(update={"error": _headline(error), "exit_code": _code(error), "failure_kind": _kind(_code(error)), "finished_at": runtime.clock()})
         try:
             result = _finish(record, runtime, None, {}, {}, request.snapshot_mode)
@@ -213,30 +225,50 @@ def _run(job: Job, request: Request, runtime: Runtime, base: RunRecord, tracker:
         with runtime.loader() as loader, _one_moment(loader, datasets, layers) as scoped, timed(log, "loaded inputs"):
             loaded = load_all(scoped, datasets, scope, layers=layers, patches=patches)
     except Exception as error:
-        log.exception("could not load the inputs")
+        failure(log, "could not load the inputs", error)
         raise stop(_code(error), error=_headline(error)) from error
     tracker.mark_loaded()
-    base = base.model_copy(update={"inputs": _input_records(loaded)})
+    base = base.model_copy(update={"inputs": dict(loaded.reads)})
     inputs = job.inputs(loaded.frames, interval=request.interval)
     planned, reasons, code = _transform(job, inputs, params, request.interval)
     record = base.model_copy(update={"outputs": {name: _output_record(entry) for name, entry in planned.items()}})
     arrow_inputs = _arrow_inputs(datasets, loaded.frames)
     if reasons or not request.publish:
         done = record.model_copy(update={"status": "failed" if reasons else "checked", "reasons": reasons, "exit_code": code, "failure_kind": _kind(code), "finished_at": runtime.clock()})
-        return _finish(done, runtime, params_text, arrow_inputs, planned, request.snapshot_mode, frames=loaded.frames)
+        return _finish(done, runtime, params_text, arrow_inputs, planned, request.snapshot_mode, frames=loaded.frames, shadow=loaded.shadow)
     publishing = record.model_copy(update={"status": "publishing", "exit_code": EXIT_PARTIAL_PUBLISH, "failure_kind": "publishing"})
-    saved = _finish(publishing, runtime, params_text, arrow_inputs, planned, "full", frames=loaded.frames)
-    if saved.snapshot is None:
+    saved = _finish(publishing, runtime, params_text, arrow_inputs, planned, "full", frames=loaded.frames, shadow=loaded.shadow)
+    snapshot = saved.snapshot
+    if snapshot is None:
         raise stop(EXIT_ERROR, error="a run that publishes saves its snapshot first: set JOB_FRAMEWORK_SNAPSHOT_ROOT, or snapshot_root in the environment")
+    tracker.recover_cmd = f"job resume {record.run_id}"  # from here a process that dies leaves a publish to finish
     tracker.mark_publishing()
-    writes = {name: entry.writes for name, entry in planned.items() if entry.writes is not None}
-    publishes = publish.publish(_publication(job, record, runtime, again=request.again), outputs, writes, runtime.destination)
-    final = _published(saved.record, publishes, outputs, runtime.clock())
-    if not keeps_frames(request.snapshot_mode, final):
-        saved.snapshot.drop_frames()  # kept while publishing, which a resume needs; published, the mode applies
-        final = final.model_copy(update={"frames_saved": False})
-    saved.snapshot.save_record(final)
+    try:
+        with held(snapshot.root / PUBLISH_LOCK):
+            final = _publish(job, saved.record, snapshot, runtime, again=request.again, existing={})
+        if not keeps_frames(request.snapshot_mode, final):
+            snapshot.drop_frames()  # kept while publishing, which a resume needs; published, the mode applies
+            final = final.model_copy(update={"frames_saved": False})
+            snapshot.save_record(final)
+    except Exception as error:  # noqa: BLE001 -- the snapshot exists: only its record changes, and it stays a publish to resume
+        failure(log, "could not finish publishing", error)
+        final = snapshot.record().model_copy(update={"error": _headline(error), "finished_at": runtime.clock()})
+        snapshot.save_record(final)
     return replace(saved, record=final)
+
+
+def _publish(job: Job, record: RunRecord, snapshot: Snapshot, runtime: Runtime, *, again: bool, existing: Mapping[str, PublishRecord]) -> RunRecord:  # noqa: PLR0913 -- the run, and where it left off
+    """Publish a run's writes from its snapshot, from where `existing` left off, saving its record before and after
+    each publish, and return its final record. The caller holds the run's `publish.lock`."""
+    outputs = job.outputs.declared()
+
+    def save(publishes: Mapping[str, PublishRecord]) -> None:
+        snapshot.save_record(record.model_copy(update={"publishes": dict(publishes)}))
+
+    publishes = publish.publish(_publication(job, record, runtime, again=again), outputs, snapshot.writes(), runtime.destination, save=save, existing=existing)
+    final = _published(record, publishes, outputs, runtime.clock())
+    snapshot.save_record(final)
+    return final
 
 
 def _publication(job: Job, record: RunRecord, runtime: Runtime, *, again: bool) -> publish.Publication:
@@ -295,25 +327,24 @@ def scope_problems(job: Job, interval: Interval | None) -> list[str]:
 
 
 def check_destinations(outputs: Mapping[str, Output], runtime: Runtime, *, publishing: bool) -> list[str]:
-    """Every reason the destination tables cannot take their rows, before anything loads. A run that does not publish
+    """Every reason the destinations cannot take their rows, before anything loads: first every reason one cannot open
+    here, found without opening any (`config:` reasons), then each table against its row. A run that does not publish
     checks the tables it can open and skips the rest."""
+    destinations = list(dict.fromkeys(output.destination for output in outputs.values()))
+    unopenable = {destination: runtime.unopenable(destination) for destination in destinations}
+    if publishing and (found := [f"config: {reason}" for reasons in unopenable.values() for reason in reasons]):
+        return found
     reasons: list[str] = []
     tables = {name: output for name, output in outputs.items() if isinstance(output, TableOutput)}
-    for destination in dict.fromkeys(output.destination for output in outputs.values()):
-        if not runtime.defines(destination):
-            if publishing:
-                reasons.append(f"config: destination {destination!r} is not defined in the environment {runtime.environment.name if runtime.environment else '(none: set FI_ENVIRONMENT)'}")
+    for destination in destinations:
+        if unopenable[destination]:
+            log.info("not checking destination %s: %s", destination, "; ".join(unopenable[destination]))
             continue
         chosen = {name: output for name, output in tables.items() if output.destination == destination}
         if not chosen:
             continue
         try:
             reasons += _check_tables(runtime, destination, chosen)
-        except LookupError as error:
-            if publishing:
-                reasons.append(f"config: {error}")
-            else:
-                log.info("not checking destination %s: %s", destination, error)
         except Exception:
             if publishing:
                 raise
@@ -383,13 +414,6 @@ def _arrow_inputs(datasets: Mapping[str, Dataset], frames: Mapping[str, pd.DataF
     return {name: conform(frames[name], datasets[name].row, name=name, naive="reject")[0] for name in datasets if name in frames}
 
 
-def _input_records(loaded: Loaded) -> dict[str, InputRecord]:
-    return {
-        name: InputRecord(rows=read.rows if read.rows is not None else len(loaded.frames[name]), source=read.source, layer=read.layer, dropped=read.dropped, seconds=read.seconds)
-        for name, read in loaded.reads.items()
-    }
-
-
 def _output_record(entry: Planned) -> snapshots.OutputRecord:
     output = entry.output
     kind: snapshots.Kind = "file" if isinstance(output, FileSink) else "http" if isinstance(output, HttpSink) else "table"
@@ -421,13 +445,14 @@ def _finish(  # noqa: PLR0913, PLR0917 -- the record, and what its snapshot keep
     mode: SnapshotMode,
     *,
     frames: Mapping[str, pd.DataFrame] | None = None,
+    shadow: Mapping[str, ShadowReport] | None = None,
 ) -> Result:
     keep = keeps_frames(mode, record)
     record = record.model_copy(update={"frames_saved": keep and bool(inputs or planned)})
     writes = {name: entry.writes for name, entry in planned.items() if entry.writes is not None}
     snapshot = None
     if runtime.snapshot_root is not None:
-        snapshot = snapshots.write(runtime.snapshot_root, record, params_text, inputs if keep else {}, writes if keep else {})
+        snapshot = snapshots.write(runtime.snapshot_root, record, params_text, inputs if keep else {}, writes if keep else {}, shadow=shadow)
         log.info("saved the snapshot", extra={"snapshot": snapshot.root.location, "frames_saved": record.frames_saved})
     return Result(record, snapshot, dict(frames or {}), dict(planned))
 
@@ -435,13 +460,13 @@ def _finish(  # noqa: PLR0913, PLR0917 -- the record, and what its snapshot keep
 def _done(tracker: TerminationTracker, record: RunRecord) -> None:
     code = record.exit_code if record.exit_code is not None else EXIT_ERROR
     summary = record.error or ("; ".join(record.reasons[:3]) if record.reasons else f"{record.job} {record.status}")
-    recover = f"job resume {record.run_id}" if record.status in {"partial", "publishing"} else f"job replay {record.run_id}" if record.frames_saved and code != EXIT_OK else None
+    tracker.recover_cmd = f"job resume {record.run_id}" if resumable(record) else None  # set here: `fail` cannot clear it
     if record.status == "published":
         tracker.finish("ok", side_effects="committed", summary=summary)
     elif code == EXIT_OK:
         tracker.finish("ok", summary=summary)
     else:
-        tracker.fail(code, side_effects="partial" if record.status == "partial" else None, summary=summary, recover_cmd=recover)
+        tracker.fail(code, side_effects="partial" if record.status == "partial" else None, summary=summary)
 
 
 def _summary(record: RunRecord) -> None:
@@ -510,6 +535,7 @@ def replay(  # noqa: PLR0913 -- the run, the request, and where and how to compa
     replaying = replace(
         request, interval=original.parsed_interval(), params=params, params_source=request.params_source or f"run:{original.run_id}",
         from_run=source, replay_of=original.run_id, publish=False, labels={**request.labels, "replay_of": original.run_id},
+        status_path=Path(os.devnull),  # a replay is not a run of the job, so it leaves the job's termination status alone
     )  # fmt: skip
     result = run(job, replaying, Runtime(None, snapshot_root, clock=clock, open_loader=layers_only))
     return Replayed(result, original, compare_writes(job, source.writes(), {name: entry.writes for name, entry in result.planned.items() if entry.writes is not None}, atol=atol))
@@ -546,16 +572,16 @@ def _empty_like(table: pa.Table) -> pd.DataFrame:
 
 def resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool = False, status_path: Path | None = None) -> RunRecord:
     """Finish publishing a run that failed partway, from its snapshot: the destinations that committed are not written
-    again. A partial publish to an endpoint that is not idempotent is refused unless `force`."""
+    again. A sink that began and did not finish, and is not safe to send again, is refused unless `force`."""
     record = source.record()
     bind(run_id=record.run_id, job=job.name)
     interval = record.parsed_interval()
     tracker = TerminationTracker(FRAMEWORK, job.name, partition=interval.partition if interval else None, run_id=record.run_id, path=status_path)
     tracker.start()
     try:
-        final = _resume(job, source, record, runtime, force=force, tracker=tracker)
-    except Exception as error:
-        log.exception("could not resume")
+        with held(source.root / PUBLISH_LOCK):
+            final = _resume(job, source, runtime, force=force, tracker=tracker)
+    except BaseException as error:  # a stopped resume is recorded too, and its lock released
         tracker.fail(_code(error), summary=_headline(error))
         raise
     _summary(final)
@@ -563,15 +589,22 @@ def resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool = False,
     return final
 
 
-def _resume(job: Job, source: Snapshot, record: RunRecord, runtime: Runtime, *, force: bool, tracker: TerminationTracker) -> RunRecord:  # noqa: PLR0913 -- resume's state, passed down
+def resumable(record: RunRecord) -> bool:
+    """Whether `job resume` can finish this run's publish: every check passed, publishing began and did not finish,
+    and the snapshot kept the writes. A publish that failed on invalid data, as a refused `Append()`, fails the same
+    way again, so a run that ends there does not resume."""
+    began = record.status in {"partial", "publishing"} or (record.status == "failed" and bool(record.publishes) and record.exit_code != EXIT_INVALID_DATA)
+    return began and not record.reasons and record.frames_saved
+
+
+def _resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool, tracker: TerminationTracker) -> RunRecord:
+    record = source.record()  # read under the lock: another process may have published since
     if record.status == "published":
         log.info("already published")
         return record
-    if record.reasons or record.status not in {"partial", "publishing", "failed"} or (record.status == "failed" and not record.publishes):
-        msg = f"run {record.run_id} is {record.status} and did not fail while publishing: only such a run resumes; run it again instead"
-        raise JobError(msg)
-    if not record.frames_saved:
-        msg = f"run {record.run_id} saved no Parquet frames: a resume needs its writes; run it again instead"
+    if not resumable(record):
+        kept = "" if record.frames_saved else ", and saved no Parquet frames"
+        msg = f"run {record.run_id} is {record.status}{kept}: only a run that passed its checks, began publishing and kept its frames resumes; run it again instead"
         raise JobError(msg)
     outputs = job.outputs.declared()
     for name, output in record.outputs.items():
@@ -579,18 +612,13 @@ def _resume(job: Job, source: Snapshot, record: RunRecord, runtime: Runtime, *, 
         if now is None or (now.destination, now.target) != (output.destination, output.target):
             msg = f"{name} is written to {(now.destination, now.target) if now else 'nothing'} now, and the run wrote {(output.destination, output.target)}: resume with the code the run ran"
             raise JobError(msg)
-    unsafe = [
-        key for key, entry in record.publishes.items() if entry.status == "partial" and key.startswith("http:") and isinstance(outputs.get(key[5:]), HttpSink) and not outputs[key[5:]].rerun_safe
-    ]
+    unsafe = [key for key, entry in record.publishes.items() if entry.status == "partial" and ":" in key and not record.outputs[key.partition(":")[2]].rerun_safe]
     if unsafe and not force:
-        msg = f"{', '.join(unsafe)} failed partway, and the endpoint is not idempotent: what it applied is unknown. Check it, then resume with --force to send every record again"
+        msg = f"{', '.join(unsafe)} began and did not finish, and sending it again is not safe: what it wrote is unknown. Check it, then resume with --force to send every record again"
         raise JobError(msg)
     tracker.mark_publishing()
     existing = {key: entry for key, entry in record.publishes.items() if entry.status in {"committed", "skipped"}}
-    publishes = publish.publish(_publication(job, record, runtime, again=False), outputs, source.writes(), runtime.destination, existing=existing)
-    final = _published(record, publishes, outputs, runtime.clock())
-    source.save_record(final)
-    return final
+    return _publish(job, record, source, runtime, again=False, existing=existing)
 
 
 @dataclass(frozen=True)
@@ -602,11 +630,21 @@ class Regression:
 
 
 def regress(job: Job, root: Root, *, last: int, atol: float = 0.0, scratch: Root | None = None) -> tuple[list[Regression], int]:
-    """Replay a job's last `last` published runs with the code of the day, and how each one's writes differ; and how
-    many published runs were skipped for having no frames. Writes nothing but the replays' snapshots in `scratch`."""
-    published = [snapshot for snapshot in snapshots.runs_of(root, job.name) if snapshot.record().status == "published"]
-    usable = [snapshot for snapshot in published if snapshot.record().frames_saved][:last]
-    skipped = sum(1 for snapshot in published[: last + len(published)] if not snapshot.record().frames_saved)
+    """Replay a job's last `last` original published runs that saved their frames, with the code of the day, and how
+    each one's writes differ; and how many published runs newer than the oldest replayed were skipped for having no
+    frames. Writes nothing but the replays' snapshots in `scratch`."""
+    usable: list[Snapshot] = []
+    skipped = 0
+    for snapshot in snapshots.runs_of(root, job.name):
+        if len(usable) == last:
+            break
+        record = snapshot.record()
+        if record.status != "published" or not record.original:
+            continue
+        if record.frames_saved:
+            usable.append(snapshot)
+        else:
+            skipped += 1
     found: list[Regression] = []
     for snapshot in usable:
         try:

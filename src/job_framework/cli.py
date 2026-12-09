@@ -198,23 +198,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.error("%s", error)  # noqa: TRY400 -- a mistake to correct, not a crash to debug
         return EXIT_ERROR
     except RunError as error:
-        log.exception("failed")
+        logs.failure(log, "failed", error)
         return error.exit_code
+    except KeyboardInterrupt:  # SIGTERM too: the termination status already says exit 1
+        log.warning("stopped")
+        return EXIT_ERROR
 
 
 def _run(args: argparse.Namespace) -> int:
     job = contract.load(args.job)
     here = _here(args, default=runtime.DEV if args.fixture else None, local_fallback=not args.publish)
     folders = ([job.directory / "tests" / "fixture"] if args.fixture else []) + list(args.data)
-    interval = Interval.day(args.as_of) if isinstance(args.as_of, date) else args.interval if isinstance(args.interval, Interval) else None
-    if interval is None and (found := first_date([FolderLayer(Root.at(folder)) for folder in folders if folder.exists()])) is not None:
-        interval = Interval.day(found)
     from_run = None
     if args.from_run is not None:
         if here.environment is not None and here.environment.name == PROD:
             msg = "--from-run answers inputs from a saved run, which a prod run never does"
             raise ValueError(msg)
         from_run = snapshots.find(here.root(), args.from_run, job.name)
+    interval = Interval.day(args.as_of) if isinstance(args.as_of, date) else args.interval if isinstance(args.interval, Interval) else None
+    if interval is None and from_run is not None:
+        interval = from_run.record().parsed_interval()  # the saved run's, as a replay's
+    if interval is None and (found := first_date([FolderLayer(Root.at(folder)) for folder in folders if folder.exists()])) is not None:
+        interval = Interval.day(found)
     params_file = _path(args, "params")
     request = runs.Request(
         interval=interval,
@@ -292,7 +297,7 @@ def _runs(args: argparse.Namespace) -> int:
         _say(json.dumps([json.loads(record.model_dump_json()) for record in found], indent=2))
         return EXIT_OK
     for record in found:
-        _say(f"{record.run_id}  {record.job:<24} {record.status:<10} exit {record.exit_code}  {record.interval or '-':<24} {record.environment or '-'}")
+        _say(f"{record.run_id}  {record.job:<24} {record.kind:<8} {record.status:<10} exit {record.exit_code}  {record.interval or '-':<24} {record.environment or '-'}")
     return EXIT_OK
 
 
@@ -338,7 +343,7 @@ def _regress(args: argparse.Namespace) -> int:
 
 def _doctor(args: argparse.Namespace) -> int:
     job = contract.load(args.job)
-    here = _here(args, local_fallback=False)
+    here = _here(args, default=runtime.DEV, local_fallback=False)
     checks = doctor.doctor(job, runs.Runtime(here.environment, here.snapshot_root))
     for check in checks:
         _say(f"{'ok  ' if check.ok else 'FAIL'}  {check.name}: {check.detail}")
@@ -395,7 +400,8 @@ def _docs(args: argparse.Namespace) -> int:
 def _print_record(record: snapshots.RunRecord) -> None:
     _say(f"{record.job} {record.run_id}: {record.status} (exit {record.exit_code}){f', {record.interval}' if record.interval is not None else ''}")
     for name, entry in record.inputs.items():
-        _say(f"  input  {name}: {entry.rows} rows from {entry.source or entry.layer}")
+        shadow = f", shadow failed: {entry.shadow_error}" if entry.shadow_error is not None else f", {entry.shadow_diffs} shadow differences" if entry.shadow_diffs is not None else ""
+        _say(f"  input  {name}: {entry.rows} rows from {entry.source or entry.layer}{f' ({entry.provider})' if entry.provider not in {None, entry.source} else ''}{shadow}")
     for name, entry in record.outputs.items():
         rows = ", ".join(f"{operation} {count}" for operation, count in entry.rows.items()) or "no rows"
         _say(f"  output {name}: {rows} -> {entry.destination}/{entry.target}")

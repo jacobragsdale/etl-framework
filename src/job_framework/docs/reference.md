@@ -63,8 +63,8 @@ several days.
 | `jf.Http(row, source=, path=, empty=)` | a JSON API: `method`, `params`, `body`, `records_path`, `paginate=jf.NextLink(...)` or `jf.Cursor(...)`, `max_pages`, `on_404` |
 | `jf.Fetch(row, source=, using=, empty=)` | `using(ctx: jf.FetchContext)`, for an API `Http` cannot describe |
 
-Every factory takes `empty` (`"not_ready"`, `"error"` or `"allow"`), `key`, `rename` (column to dot-path in the
-source's records, as `{"security_id": "instrument.id"}`), `needs` (`{"ids": list[str]}`) and the loader's options
+Every factory takes `empty` (`"not_ready"`, `"error"` or `"allow"`), `key`, `rename` (dot-path in the source's
+records to column, as `{"instrument.id": "security_id"}`), `needs` (`{"ids": list[str]}`) and the loader's options
 (`on_invalid`, `max_invalid`, `batch_size`, `timeout`, `max_rows`). `.given(ids=other["column"])` fills a need from
 another input. A query binds `as_of_date`, `interval_start`, `interval_end` and its needs, and nothing else.
 
@@ -73,7 +73,7 @@ another input. A query binds `as_of_date`, `interval_start`, `interval_end` and 
 | Declaration | Writes |
 |---|---|
 | `jf.Table(row, destination=, table=, write=, key=None)` | a SQL table (mssql, oracle), or a dev `parquet-table` |
-| `jf.FileSink(row, destination=, path=, write=)` | `.parquet`, `.csv`, `.json`, `.jsonl` or `.xlsx` under a `file` destination; `write` is `jf.Replace()` or `jf.Append()`; `.xlsx` only `Replace()` |
+| `jf.FileSink(row, destination=, path=, write=, key=None)` | `.parquet`, `.csv`, `.json`, `.jsonl` or `.xlsx` under a `file` destination; `write` is `jf.Replace()` or `jf.Append()`; `.xlsx` only `Replace()`; `key` matches rows in `job diff` and `job replay` |
 | `jf.HttpSink(row, destination=, path=, idempotent=, batch_size=None, format_body=None)` | records POSTed under an `http` destination |
 
 A `path` may format the scope: `"prices/{as_of_date}.csv"`. Outputs publish in the order declared, table
@@ -81,7 +81,7 @@ destinations first. The transform returns `Outputs(name=frame, ...)` with every 
 
 | Write mode | Operations, in one transaction |
 |---|---|
-| `jf.Append()` | insert; a second publish of an overlapping interval is refused without `--again` |
+| `jf.Append()` | insert; a second publish of an overlapping interval is refused without `--again`, which refuses its whole destination: give it a destination of its own |
 | `jf.Replace()` | delete every row, insert |
 | `jf.ReplaceWhere(date=COLUMN)` | delete the run's interval's rows, insert; every inserted row must fall in it |
 | `jf.ReplaceWhere(interval=COLUMN, matching=(...))` | the same on a datetime column, and/or rows matching the frame's values |

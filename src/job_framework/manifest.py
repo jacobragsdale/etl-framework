@@ -11,12 +11,13 @@ from fi_core.meta import Schedule, derived_asset_refs, to_meta_spec
 from fi_job_contract.assets import AssetRef, normalize_asset_name, table_asset_uri
 from fi_job_contract.manifest import JobManifest, Partitioning, RepoManifest
 
-from job_framework.contract import Job, repo_root
+from job_framework.contract import Job, JobError, repo_root
 from job_framework.outputs import TableOutput
 from job_framework.runs import scope_problems
 from job_framework.version import FRAMEWORK, VERSION
 
 SNAPSHOT_ROOT_VAR = "JOB_FRAMEWORK_SNAPSHOT_ROOT"
+DEFAULT_PARAMS = "params/default.json"
 
 
 def build(jobs: Sequence[Job], *, environment: environments.Environment | None = None, image: str | None = None, repo: str | None = None) -> RepoManifest:
@@ -71,9 +72,7 @@ def _entry(job: Job, schedule: Schedule | None, environment: environments.Enviro
         snapshot_root_var=SNAPSHOT_ROOT_VAR,
     )
     parts = partitioning(job)
-    args = ["run", job.name, "--publish"]
-    if job.params is not None:
-        args[2:2] = ["--params", str((job.directory / (schedule.params if schedule else "params/default.json")).relative_to(_repo(job)))]
+    args = ["run", job.name, *_params_args(job, schedule), "--publish"]
     produced_refs = produced(job)
     return JobManifest(
         name=f"{job.name}_{schedule.name}" if schedule else job.name,
@@ -95,6 +94,21 @@ def _entry(job: Job, schedule: Schedule | None, environment: environments.Enviro
         required_secrets=tuple(secrets),
         meta=to_meta_spec(meta, produced_refs, sla=schedule.sla if schedule else None),
     )
+
+
+def _params_args(job: Job, schedule: Schedule | None) -> list[str]:
+    """`--params FILE` for a params file that exists. A missing default file means the class's defaults; a missing
+    file a schedule names is a mistake."""
+    if job.params is None:
+        return []
+    named = schedule.params if schedule is not None else DEFAULT_PARAMS
+    file = job.directory / named
+    if not file.exists():
+        if named == DEFAULT_PARAMS:
+            return []
+        msg = f"{job.name}'s schedule {schedule.name if schedule else ''} names {named}, which is not in {job.directory}"
+        raise JobError(msg)
+    return ["--params", str(file.relative_to(_repo(job)))]
 
 
 def _repo(job: Job) -> Path:

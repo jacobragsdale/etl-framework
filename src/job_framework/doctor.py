@@ -1,6 +1,6 @@
 """`job doctor JOB`: whether a job can run here, checked without loading a row. Each check says what it found:
-the contract, the params, each SQL file, each source and destination in the environment, each destination table
-against its row, and the snapshot root."""
+the contract, the params, each SQL file, that each source and destination can open in the environment (defined, its
+variables set), each destination table against its row, and the snapshot root."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,8 +10,9 @@ from fi_core import environments
 from fi_core.storage import Root
 
 from job_framework import runs
-from job_framework.contract import Job
+from job_framework.contract import Job, repo_root
 from job_framework.runs import Runtime
+from job_framework.runtime import ENVIRONMENTS_FILE
 
 
 @dataclass(frozen=True)
@@ -28,20 +29,26 @@ def doctor(job: Job, runtime: Runtime) -> list[Check]:
     checks += [Check(f"sql {name}", ok=query.exists(), detail=query.name if query.exists() else f"{query} is missing") for name, query in queries]
     environment = runtime.environment
     if environment is None:
-        checks.append(Check("environment", ok=False, detail="none: set FI_ENVIRONMENT, and FI_ENVIRONMENTS or an environments.toml"))
+        checks.append(Check("environment", ok=False, detail=_no_environment(job, runtime)))
     else:
         checks.append(Check("environment", ok=True, detail=f"{environment.name} from {environment.file}"))
         used = {provider.source for dataset in job.inputs.declared().values() for provider in dataset.all_providers().values()}
-        checks += [
-            Check(f"source {source}", ok=source in environment.sources, detail="defined" if source in environment.sources else "not defined in the environment")
-            for source in sorted(used - {environments.FILE})
-        ]
+        for source in sorted(used - {environments.FILE}):
+            reasons = environments.preflight(environment, sources=[source], environ=runtime.environ)
+            checks.append(Check(f"source {source}", ok=not reasons, detail="; ".join(reasons) or "defined, and its variables are set"))
     reasons = _attempt_list(lambda: runs.check_destinations(job.outputs.declared(), runtime, publishing=True))
     destinations = sorted({output.destination for output in job.outputs.declared().values()})
     checks.append(Check(f"destinations {', '.join(destinations)}", ok=not reasons, detail="; ".join(reasons) or "defined, and each table fits its row"))
     root = runtime.snapshot_root
     checks.append(_attempt("snapshot root", lambda: _reachable(root)))
     return checks
+
+
+def _no_environment(job: Job, runtime: Runtime) -> str:
+    location, _ = environments.resolve_environment_selector(None, None, environ=runtime.environ)
+    if location is not None or (repo_root(job.directory) / ENVIRONMENTS_FILE).exists():
+        return "none: set FI_ENVIRONMENT to a section of the environments file"
+    return f"none: there is no environments file: add {ENVIRONMENTS_FILE} to the repo, or set FI_ENVIRONMENTS"
 
 
 def _reachable(root: Root | None) -> str:

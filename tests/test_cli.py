@@ -58,14 +58,26 @@ def test_runs_show_diff_replay_and_regress(here: Path, capsys: pytest.CaptureFix
     assert main(["runs", "--json"]) == 0
     listed = json.loads(capsys.readouterr().out)
     assert [record["status"] for record in listed] == ["published", "published"]
-    assert main(["show", "latest", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["run_id"] == listed[0]["run_id"]
-    assert main(["diff", "prev", "latest"]) == 5
+    newer, older = (record["run_id"] for record in listed)
+    assert main(["show", newer, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == newer
+    assert main(["diff", older, newer]) == 5
     assert "1 added" in capsys.readouterr().out
-    assert main(["replay", "latest"]) == 0
+    assert main(["replay", newer]) == 0
+    capsys.readouterr()
+    assert main(["runs"]) == 0
+    assert [line.split()[2] for line in capsys.readouterr().out.splitlines()] == ["replay", "what-if", "what-if"]
+    assert main(["show", "latest"]) == 1  # fixture runs and replays are never latest
     assert main(["regress", EXAMPLE, "--last", "2"]) == 0
-    assert "2 replayed, 0 changed" in capsys.readouterr().out
+    assert "0 replayed, 0 changed" in capsys.readouterr().out  # nor replayed by regress
     assert len(list((here / "snapshots").rglob("run.json"))) == 3  # two runs and a replay; regress saves nothing
+
+
+def test_a_from_run_without_a_day_takes_the_saved_runs(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    main(["run", EXAMPLE, "--fixture"])
+    saved = capsys.readouterr().out.split()[1].rstrip(":")
+    assert main(["run", EXAMPLE, "--from-run", saved]) == 0
+    assert "2026-11-05" in capsys.readouterr().out.splitlines()[0]
 
 
 def test_a_run_from_a_saved_run_is_refused_in_prod(here: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -86,12 +98,31 @@ def test_a_bad_param_is_a_usage_error(here: Path) -> None:
     del here
 
 
-def test_doctor_lists_what_is_missing(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_doctor_reads_dev_as_a_fixture_run_does_and_lists_what_is_missing(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["doctor", EXAMPLE]) == 1
     out = capsys.readouterr().out
-    assert "FAIL  environment" in out
+    assert "ok    environment: dev" in out
     assert "ok    sql trades" in out
+    assert "FAIL  source source: source 'source' is not defined" in out
     del here
+
+
+def test_doctor_fails_a_source_whose_variable_is_not_set(here: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    source = '[environments.dev.sources.source]\nkind = "mssql"\nserver = "${CONTOSO_SQL_HOST}"\ndatabase = "trading"\n'
+    (here / "environments.toml").write_text(ENVIRONMENTS + source, encoding="utf-8")
+    monkeypatch.delenv("CONTOSO_SQL_HOST", raising=False)
+    assert main(["doctor", EXAMPLE]) == 1
+    assert "FAIL  source source:" in (out := capsys.readouterr().out)
+    assert "CONTOSO_SQL_HOST" in out
+    monkeypatch.setenv("CONTOSO_SQL_HOST", "sql.contoso.com")
+    main(["doctor", EXAMPLE])
+    assert "ok    source source: defined, and its variables are set" in capsys.readouterr().out
+
+
+def test_doctor_names_the_missing_environments_file(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (here / "environments.toml").unlink()
+    assert main(["doctor", EXAMPLE]) == 1
+    assert "FAIL  environment: none: there is no environments file" in capsys.readouterr().out
 
 
 def test_manifest_and_ddl(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -99,12 +130,12 @@ def test_manifest_and_ddl(here: Path, capsys: pytest.CaptureFixture[str]) -> Non
     found = load_manifest(capsys.readouterr().out)
     entry = found.jobs[0]
     assert (found.framework, entry.partitioning, entry.date_arg) == ("job-framework", "daily", "--as-of")
-    assert "--params" in entry.args
+    assert "--params" not in entry.args  # it has Params, and no params/default.json: the class's defaults
     assert "JOB_FRAMEWORK_SNAPSHOT_ROOT" in entry.required_env_vars
     assert main(["ddl", EXAMPLE, "--dialect", "mssql"]) == 0
     assert "CREATE TABLE daily_positions" in capsys.readouterr().out
     assert main(["ddl", "--ledger", "dbo.job_publishes", "--dialect", "oracle"]) == 0
-    assert "framework_version VARCHAR2(50 CHAR) NOT NULL" in capsys.readouterr().out
+    assert '"FRAMEWORK_VERSION" VARCHAR2(50 CHAR) NOT NULL' in capsys.readouterr().out
     del here
 
 

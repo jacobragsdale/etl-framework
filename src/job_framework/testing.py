@@ -212,6 +212,7 @@ def _state(folder: Path) -> dict[str, pa.Table]:
             continue
         if path.suffix == ".parquet":
             table = Root.at(path).read_arrow_table()
+            table = table.cast(pa.schema([field.with_type(field.type.value_type) if pa.types.is_dictionary(field.type) else field for field in table.schema]))  # sort_by takes no dictionary
             found[path.relative_to(folder).as_posix()] = table.sort_by([(name, "ascending") for name in table.column_names]) if table.num_rows else table
         else:
             found[path.relative_to(folder).as_posix()] = pa.table({"bytes": [path.read_bytes()]})

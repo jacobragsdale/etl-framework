@@ -1,10 +1,12 @@
 """`CREATE TABLE` statements for a job's tables, and for the ledger, from their rows. A run never creates or alters a
-SQL table: these are printed for whoever has the rights to run them. A string column without a `MaxLength` is
+SQL table: these are printed for whoever has the rights to run them. Column names are quoted as the drivers quote them
+(`[close]`, `"CLOSE"`), so a name that is a SQL keyword is a column. A string column without a `MaxLength` is
 unbounded, and says so in a comment beside it."""
 
 from typing import Literal
 
 from fi_core.data import Column, Row, columns
+from fi_core.data.table import quoted
 
 from job_framework.ledger import KEY, LedgerRow
 
@@ -27,10 +29,10 @@ _FIXED: dict[tuple[str, Dialect], str] = {
 
 
 def create_table(table: str, row: type[Row], key: tuple[str, ...], dialect: Dialect) -> str:
-    items = [(f"{column.name} {_type(column, dialect)}{'' if column.nullable else ' NOT NULL'}", _note(column)) for column in columns(row)]
+    items = [(f"{quoted(column.name, dialect)} {_type(column, dialect)}{'' if column.nullable else ' NOT NULL'}", _note(column)) for column in columns(row)]
     if key:
         bare = table.rsplit(".", 1)[-1].lower()
-        items.append((f"CONSTRAINT pk_{bare} PRIMARY KEY ({', '.join(key)})", ""))
+        items.append((f"CONSTRAINT pk_{bare} PRIMARY KEY ({', '.join(quoted(name, dialect) for name in key)})", ""))
     lines = [f"    {definition}{',' if index < len(items) - 1 else ''}{note}" for index, (definition, note) in enumerate(items)]
     return f"CREATE TABLE {table} (\n" + "\n".join(lines) + "\n);\n"
 
@@ -39,7 +41,7 @@ def ledger(table: str, dialect: Dialect) -> str:
     """The ledger, one table per destination a job writes, keyed by run and output, and indexed for the rerun guard's
     lookup by job and output."""
     bare = table.rsplit(".", 1)[-1].lower()
-    return create_table(table, LedgerRow, KEY, dialect) + f"CREATE INDEX ix_{bare}_output ON {table} (job, output);\n"
+    return create_table(table, LedgerRow, KEY, dialect) + f"CREATE INDEX ix_{bare}_output ON {table} ({quoted('job', dialect)}, {quoted('output', dialect)});\n"
 
 
 def _type(column: Column, dialect: Dialect) -> str:

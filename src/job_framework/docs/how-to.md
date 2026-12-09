@@ -41,7 +41,7 @@ class Inputs(jf.Inputs):
         method="POST",
         body={"ids": "{ids}", "date": "{as_of_date}"},
         records_path="data.prices",
-        rename={"security_id": "instrument.id", "close": "close.value"},
+        rename={"instrument.id": "security_id", "close.value": "close"},
         needs={"ids": list[str]},
         batch_size=500,
         empty="not_ready",
@@ -64,7 +64,9 @@ class Report(jf.Outputs):
 ```
 
 `drop_zone` is a `file` destination (`root = "abfs://..."` or a folder). The file is written whole or not at all.
-`.xlsx` writes datetimes as the wall time of their column's `Zone`, and takes `Replace()` only.
+`.xlsx` writes datetimes as the wall time of their column's `Zone`, and takes `Replace()` only. Pass `key=("account_id",
+"security_id")` when the file's rows have one, as the table it shares a row with does: `job replay` and `job diff`
+then match rows by it, rather than listing each changed row as one removed and one added.
 
 ## POST records to an API
 
@@ -74,8 +76,8 @@ class Feed(jf.Outputs):
 ```
 
 Say whether the endpoint applies a request sent twice once. Each request carries an `Idempotency-Key` that is the
-same for the same rows of the same day. When `idempotent=False`, a failed request is not retried and the run is
-recorded as partial; check the endpoint before `job resume RUN --force`.
+same for the same rows of the same day. A sink that fails is recorded as partial. When `idempotent=False`, a failed
+request is not retried, and `job resume` refuses to send again until you have checked the endpoint and pass `--force`.
 
 ## Choose a write mode
 
@@ -83,6 +85,10 @@ recorded as partial; check the endpoint before `job resume RUN --force`.
 - A table keyed by id that the job keeps current: `Upsert()` with `key=`.
 - An event log the job only adds to: `InsertNew()` with `key=`, or `Append()` when there is no key; a second
   append of the same day is refused unless `--again`.
+
+A destination's tables commit in one transaction, so an `Append()` that refuses a rerun refuses its whole
+destination. Give an `Append()` table its own destination (a second entry in `environments.toml` for the same
+database) when the tables beside it must be rerun on their own, as a corrected day's `ReplaceWhere`.
 - Anything else: `Manual()`, and return `jf.Changes(...)` from the transform.
 
 ## Run for another day or several
@@ -92,15 +98,22 @@ recorded as partial; check the endpoint before `job resume RUN --force`.
 
 ## Try a change on real data
 
-- `job run JOB --from-run RUN` answers every input from a saved run (never in prod).
+- `job run JOB --from-run RUN` answers every input from a saved run, for its day unless `--as-of` says another (never
+  in prod).
 - `job run JOB --data DIR` answers the datasets DIR has a file for, and reads the rest.
 - `job run JOB --patches DIR` applies patch files to the inputs as they land.
 - `job replay RUN --param key=value` reruns a saved run with other params and diffs the writes.
 
 ## Finish a publish that failed
 
-`job show latest` says which destinations committed. After fixing the cause, `job resume RUN` publishes the rest
-from the snapshot; what committed is not written again.
+`job show RUN` says which destinations committed, and the termination status's `recover_cmd` names the run. After
+fixing the cause, `job resume RUN` publishes the rest from the snapshot; what committed is not written again. A sink
+that began and did not finish, and is not safe to send again (an `HttpSink` that is not idempotent, a `FileSink` that
+appends), is refused until you have checked what it wrote and pass `--force`.
+
+A process killed while publishing (SIGKILL, out of memory) leaves `publish.lock` in the run's folder, and `job resume`
+refuses while it is there, naming the host and pid that held it. Check that the process is gone, check the
+destinations as above, then delete `SNAPSHOT_ROOT/JOB/RUN_ID/publish.lock` and resume.
 
 ## Create the tables in SQL Server or Oracle
 
@@ -109,6 +122,9 @@ ledger, once per destination. Name the ledger in the destination's `write.ledger
 
 ## Deploy
 
-Build the image with `docker build --build-arg GIT_SHA=$(git rev-parse HEAD) .`, export `job manifest --output
-manifest.json`, and give the scheduler both. Each job runs as `job run JOB --as-of DATE --publish` in the `prod`
-section; `job doctor JOB` there says what is missing.
+Build the image with `docker build --build-arg GIT_SHA=$(git rev-parse HEAD) .`, export
+`FI_ENVIRONMENT=prod job manifest --output manifest.json`, and give the scheduler both. The manifest lists the
+variables and secrets of the section it is exported in, so export it in `prod`, not in the `dev` a `.env` may set.
+Each job runs as `job run JOB --as-of DATE --publish` in the `prod` section; `job doctor JOB` there says what is
+missing. A job's `--params` is scheduled only for a params file that exists; without one the run takes the class's
+defaults.

@@ -5,10 +5,11 @@
                                         reason not to write, and each destination's publish
       params.json                       the params, as the run read them
       inputs/NAME.parquet               each input as it loaded, in its row's Arrow schema
+      shadow/NAME.parquet               where an input's shadow source differed from it, `fi_core.diff`'s columns
       outputs/NAME/OPERATION.parquet    each output's rows: upsert, insert_new, insert and delete_matching
 
 It is written whole, under a hidden name renamed into place, before anything is published, so a run that fails leaves
-what it read for a replay. Inputs are kept as loaded, never derived frames: a replay runs the transform again on them,
+what it read for a replay. Once it is in place only `run.json` changes, through `Snapshot.save_record`. Inputs are kept as loaded, never derived frames: a replay runs the transform again on them,
 with the code of the day. The Parquet files are left out of a run that was not ready, and of a run its snapshot mode
 keeps light: `run.json` then says `"frames_saved": false`, and such a run neither replays nor resumes."""
 
@@ -18,9 +19,13 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import islice
 from typing import Literal
 
+import pandas as pd
 import pyarrow as pa
+from fi_core.data.loader import DatasetRead
+from fi_core.data.shadow import ShadowReport
 from fi_core.storage import Root
 from pydantic import Field
 
@@ -35,16 +40,6 @@ type Status = Literal["failed", "checked", "publishing", "published", "partial"]
 one failed, which `job resume` finishes."""
 type SnapshotMode = Literal["full", "on_failure", "metadata_only"]
 type Kind = Literal["table", "file", "http"]
-
-
-class InputRecord(Model):
-    rows: int
-    source: str | None = None
-    """The source it was read from, or `file:PATH`; None where a layer answered it."""
-    layer: str = "source"
-    """What answered it: `source`, a fixture or data folder (`folder:PATH`), or a saved run (`run:RUN_ID`)."""
-    dropped: int = 0
-    seconds: float | None = None
 
 
 class DeleteRecord(Model):
@@ -102,7 +97,8 @@ class RunRecord(Model):
     replay_of: str | None = None
     from_run: str | None = None
     status: Status
-    inputs: dict[str, InputRecord] = Field(default_factory=dict)
+    inputs: dict[str, DatasetRead] = Field(default_factory=dict)
+    """How each input was read: its source and provider, or the layer that answered it, its rows, and its shadow's."""
     outputs: dict[str, OutputRecord] = Field(default_factory=dict)
     reasons: list[str] = Field(default_factory=list)
     """Every reason the run may not write: from the destinations, the outputs and the job's own check."""
@@ -116,6 +112,17 @@ class RunRecord(Model):
 
     def parsed_interval(self) -> Interval | None:
         return Interval.parse(self.interval) if self.interval is not None else None
+
+    @property
+    def original(self) -> bool:
+        """A run of the job as its environment's sources gave it: not a replay, and given no data (a fixture, `--data`,
+        `--from-run`) and no patches. Only an original run is `latest` or `prev`, and only one is replayed by `job regress`."""
+        return self.replay_of is None and not self.layers and not self.patches
+
+    @property
+    def kind(self) -> Literal["run", "replay", "what-if"]:
+        """`run`, an original run; `replay`, a saved run's transform run again; `what-if`, a run given data or patches."""
+        return "run" if self.original else "replay" if self.replay_of is not None else "what-if"
 
 
 def new_run_id() -> str:
@@ -172,27 +179,30 @@ WRITERS = 4
 """Parquet files a snapshot writes at once: enough to overlap the uploads to a remote root, few enough to bound memory."""
 
 
-def write(root: Root, record: RunRecord, params_json: str | None, inputs: Mapping[str, pa.Table], writes: Mapping[str, Writes]) -> Snapshot:
-    """Write a run's snapshot whole, and return it."""
+def write(  # noqa: PLR0913 -- the record, and each kind of file the snapshot holds
+    root: Root, record: RunRecord, params_json: str | None, inputs: Mapping[str, pa.Table], writes: Mapping[str, Writes], *, shadow: Mapping[str, ShadowReport] | None = None
+) -> Snapshot:
+    """Write a run's snapshot whole, and return it. A run's snapshot is written once: what fails here leaves nothing."""
     final = root / record.job / record.run_id
     staging = root / record.job / f".{record.run_id}.tmp"
     staging.make_dir()
     try:
         if params_json is not None:
             (staging / "params.json").write_bytes(params_json.encode())
-        _write_frames(staging, inputs, writes)
+        _write_frames(staging, inputs, writes, {name: report.diffs for name, report in (shadow or {}).items() if len(report.diffs)})
         (staging / "run.json").write_bytes(record.model_dump_json(indent=2).encode())
+        staging.move_to(final)
     except BaseException:
         if staging.exists():
             staging.delete_dir()
         raise
-    staging.move_to(final)
     return Snapshot(final)
 
 
-def _write_frames(folder: Root, inputs: Mapping[str, pa.Table], writes: Mapping[str, Writes]) -> None:
+def _write_frames(folder: Root, inputs: Mapping[str, pa.Table], writes: Mapping[str, Writes], shadow: Mapping[str, pd.DataFrame] | None = None) -> None:
     files = [(folder / "inputs" / f"{name}.parquet", table) for name, table in inputs.items()]
     files += [(folder / "outputs" / name / f"{operation}.parquet", table) for name, entry in writes.items() for operation, table in entry.tables().items()]
+    files += [(folder / "shadow" / f"{name}.parquet", pa.Table.from_pandas(diffs, preserve_index=False)) for name, diffs in (shadow or {}).items()]
     if not files:
         return
     for parent in {target.parent.path: target.parent for target, _ in files}.values():
@@ -228,14 +238,14 @@ def runs_of(root: Root, job: str | None = None) -> list[Snapshot]:
 
 
 def find(root: Root, reference: str, job: str | None = None) -> Snapshot:
-    """A run by its id, or `latest` or `prev` (the one before it): any job's, unless `job` is given."""
+    """A run by its id, or `latest` or `prev` (the original run before it): any job's, unless `job` is given."""
     if reference in {"latest", "prev"}:
-        found = runs_of(root, job)
-        index = 0 if reference == "latest" else 1
-        if len(found) <= index:
-            msg = f"no {reference} run{f' of {job}' if job is not None else ''} under {root.location}"
+        originals = (snapshot for snapshot in runs_of(root, job) if snapshot.record().original)
+        found = next(islice(originals, 0 if reference == "latest" else 1, None), None)
+        if found is None:
+            msg = f"no {reference} run{f' of {job}' if job is not None else ''} under {root.location} (replays and runs on given data do not count)"
             raise LookupError(msg)
-        return found[index]
+        return found
     folders = [root / job] if job is not None else root.children()
     for folder in folders:
         if (candidate := folder / reference).is_dir() and (candidate / "run.json").exists():

@@ -50,7 +50,8 @@ def run(  # noqa: PLR0913 -- every option is a keyword
 
 
 def replay(job: ModuleType, run_id: str = "latest", *, params: Mapping[str, object] | None = None, atol: float = 0.0) -> runs.Replayed:
-    """Run a saved run's transform again, with the code of the day, and compare its writes to the run's."""
+    """Run a saved run's transform again, with the code of the day, and compare its writes to the run's. `latest` is
+    the newest original run, so not a fixture run: give a fixture run's id, as `jf.run(...).record.run_id`."""
     found = contract.read(job)
     repo = contract.repo_root(found.directory)
     runtime.load_dotenv(repo)

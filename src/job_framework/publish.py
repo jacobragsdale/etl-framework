@@ -3,6 +3,10 @@ one transaction, in the order its outputs are declared, then each file and HTTP 
 least reversible goes last. The first failure stops the rest; what committed stays committed, and `job resume`
 publishes the rest from the run's snapshot, the same rows, not a fresh extract.
 
+Each publish is saved as `partial` before it is sent and with its outcome after, so a process that dies leaves "began,
+end unknown" on exactly the one in flight. A table destination that raised rolled back, so it is `failed`; a sink that
+raised may have written some of its rows, so it is `partial`.
+
 In a table destination, each table and the ledger are written through the one `fi_core.data.table.Writer`, and commit
 together. Inside the transaction each table is described again and checked against its row and the rows about to be
 written; an `Append()` refuses an interval the ledger says it already holds, unless the run says `again`; and a run the
@@ -13,12 +17,13 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 
 from fi_core.data import Destination, Row, Table, Within, check_table, check_values, columns
 from fi_core.environments import NoopDestination
 from fi_core.errors import InvalidData, RunError
 from fi_core.files import ParquetDestination
-from fi_core.logs import timed
+from fi_core.logs import failure, timed
 from fi_job_contract.exit_codes import EXIT_ERROR
 
 from job_framework import ledger
@@ -60,43 +65,51 @@ def keys(outputs: Mapping[str, Output]) -> list[str]:
     return tables + [f"{'file' if isinstance(output, FileSink) else 'http'}:{name}" for name, output in outputs.items() if not isinstance(output, TableOutput)]
 
 
-def publish(
-    publication: Publication, outputs: Mapping[str, Output], writes: Mapping[str, Writes], open_destination: Opener, *, existing: Mapping[str, PublishRecord] | None = None
+def publish(  # noqa: PLR0913 -- what to publish, where, and how to save its progress
+    publication: Publication,
+    outputs: Mapping[str, Output],
+    writes: Mapping[str, Writes],
+    open_destination: Opener,
+    *,
+    save: Callable[[Mapping[str, PublishRecord]], None],
+    existing: Mapping[str, PublishRecord] | None = None,
 ) -> dict[str, PublishRecord]:
-    """Each publish's outcome, in order, from where `existing` (a resumed run's) left off; the first failure ends it."""
+    """Each publish's outcome, in order, from where `existing` (a resumed run's) left off; the first failure ends it.
+    `save` is called with every outcome so far before each publish is sent and after it."""
     from job_framework import sinks  # noqa: PLC0415 -- httpx and the file writers load only for a run that publishes to them
 
     records: dict[str, PublishRecord] = dict(existing or {})
     for key in keys(outputs):
         if key in records and records[key].status in {"committed", "skipped"}:
             continue
+        records[key] = PublishRecord(status="partial", at=publication.clock())
+        save(records)
         kind, _, name = key.partition(":")
         if not name:
             chosen = {output_name: output for output_name, output in outputs.items() if isinstance(output, TableOutput) and output.destination == key}
-            records[key] = _guarded(publication, key, lambda chosen=chosen, key=key: _publish_tables(publication, key, chosen, writes, open_destination))
+            records[key] = _guarded(publication, key, lambda chosen=chosen, key=key: _publish_tables(publication, key, chosen, writes, open_destination), raised="failed")
         elif kind == "file":
             output = outputs[name]
             records[key] = _guarded(publication, key, lambda output=output, name=name: sinks.publish_file(publication, name, output, writes[name], open_destination))  # ty: ignore[invalid-argument-type] -- a file key names a FileSink
         else:
             output = outputs[name]
             records[key] = _guarded(publication, key, lambda output=output, name=name: sinks.publish_http(publication, name, output, writes[name], open_destination))  # ty: ignore[invalid-argument-type] -- an http key names an HttpSink
+        save(records)
         if records[key].status not in {"committed", "skipped"}:
             break
     return records
 
 
-def _guarded(publication: Publication, key: str, attempt: Callable[[], PublishRecord]) -> PublishRecord:
+def _guarded(publication: Publication, key: str, attempt: Callable[[], PublishRecord], *, raised: Literal["failed", "partial"] = "partial") -> PublishRecord:
+    """The publish's outcome; for one that raised, `raised`: `failed` for a transaction that rolled back, `partial` for a
+    sink, which may have written some of its rows. A refusal is `failed` either way: it is raised before any write."""
     try:
         return attempt()
-    except Exception as error:
-        log.exception("could not publish %s; nothing of it is committed", key)
-        return failed(publication, error)
-
-
-def failed(publication: Publication, error: BaseException, *, status: str = "failed") -> PublishRecord:
-    code = error.exit_code if isinstance(error, RunError) else EXIT_ERROR
-    kind = {3: "not_ready", 4: "unavailable", 5: "invalid_data"}.get(code, "error")
-    return PublishRecord(status="partial" if status == "partial" else "failed", at=publication.clock(), error=f"{type(error).__name__}: {error}", exit_code=code, failure_kind=kind)
+    except Exception as error:  # noqa: BLE001 -- failure() logs it, with its traceback where it is a bug
+        failure(log, f"could not publish {key}", error)
+        code = error.exit_code if isinstance(error, RunError) else EXIT_ERROR
+        kind = {3: "not_ready", 4: "unavailable", 5: "invalid_data"}.get(code, "error")
+        return PublishRecord(status="failed" if isinstance(error, PublishRefusedError) else raised, at=publication.clock(), error=f"{type(error).__name__}: {error}", exit_code=code, failure_kind=kind)
 
 
 def _publish_tables(publication: Publication, destination: str, outputs: Mapping[str, TableOutput], writes: Mapping[str, Writes], open_destination: Opener) -> PublishRecord:

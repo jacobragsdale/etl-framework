@@ -42,8 +42,9 @@ For an agent working in a job repo. It matches the job-framework version install
 ```sh
 uv run job run JOB --fixture                 # load from tests/fixture, transform, check; writes nothing
 uv run job run JOB --fixture --publish       # and write dev's Parquet tables
-uv run job show latest                       # what the last run read, wrote and why it stopped
-uv run job replay latest                     # rerun the last run's transform on its saved inputs, and diff
+uv run job runs JOB                          # recent runs; latest/prev skip fixture runs and replays
+uv run job show RUN                          # what a run read, wrote and why it stopped
+uv run job replay RUN                        # rerun a run's transform on its saved inputs, and diff
 uv run job doctor JOB                        # can this job run here?
 uv run pytest && uv run ruff check . && uv run ruff format --check . && uv run ty check
 ```

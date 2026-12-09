@@ -34,8 +34,9 @@ prices 01...: checked (exit 0), 2026-11-05..2026-11-06
   output daily_prices: insert 2 -> warehouse/daily_prices
 ```
 
-`checked` means every check passed and nothing was written. The run's snapshot is in `snapshots/`; `uv run job show
-latest` prints it again.
+`checked` means every check passed and nothing was written. The run's snapshot is in `snapshots/`; `uv run job runs`
+lists it, and `uv run job show RUN` prints it again. (`latest` names the newest run on real sources, never a fixture
+run.)
 
 ## 3. Read the job
 
@@ -101,7 +102,7 @@ def check(inputs: Inputs, outputs: Outputs) -> list[str]:
     return []
 ```
 
-A run whose check returns a reason exits 5 and writes nothing; `uv run job show latest` lists the reason.
+A run whose check returns a reason exits 5 and writes nothing; `uv run job show RUN` lists the reason.
 
 ## 6. Publish to dev
 
@@ -116,10 +117,10 @@ run. Run it again: the day is replaced, not doubled.
 
 ## 7. Replay
 
-Change the transform again, then replay the last run on its saved inputs:
+Change the transform again, then replay the last run on its saved inputs, by its id from `uv run job runs`:
 
 ```sh
-uv run job replay latest
+uv run job replay RUN
 ```
 
 It prints how the writes differ from the run's, and exits 5 when they do. In production, `job regress prices`

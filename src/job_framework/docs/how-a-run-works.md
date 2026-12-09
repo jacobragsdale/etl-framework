@@ -42,8 +42,9 @@ yesterday's inputs and diffs the writes, so a change to a transform is tested on
 
 **Rerunning is safe by construction.** `ReplaceWhere`, `Replace`, `Upsert` and `InsertNew` give the same table
 however often they run. `Append` cannot, so the ledger refuses a second append of an interval unless the run says
-`--again`; an `HttpSink` that is not idempotent records a failure as partial, and `job resume` resends only with
-`--force`.
+`--again`. Each publish is saved as begun before it is sent and with its outcome after, so a run killed mid-publish
+leaves exactly one publish unfinished; `job resume` sends that one again only when it is safe (a table destination,
+an idempotent `HttpSink`, a `FileSink` that replaces) or with `--force`.
 
 **Pure job code.** `transform` and `check` see pandas frames and return them. They cannot reach a database, a file
 or the network through their imports, which each job's contract tests check. That is what makes a fixture run, a

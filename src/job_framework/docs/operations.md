@@ -9,22 +9,25 @@ behind. Job authors' reference is `job docs reference`.
 |---|---|
 | `job run JOB [--fixture] [--as-of DATE \| --interval A..B] [--params FILE] [--param K=V] [--data DIR] [--patches DIR] [--from-run RUN] [--label K=V] [--publish] [--again] [--snapshot-mode full\|on_failure\|metadata_only]` | Load, transform, check and save a snapshot; with `--publish`, write the outputs when every check passed |
 | `job replay RUN\|latest\|prev [--job JOB] [--params FILE] [--param K=V] [--data DIR] [--patches DIR] [--samples N] [--atol X]` | Run a saved run's transform again on its saved inputs, with the code of the day; print how its writes differ. Exits 5 on a difference |
-| `job resume RUN\|latest [--job JOB] [--force]` | Finish publishing a run that failed partway, from its snapshot |
-| `job runs [JOB] [--last N] [--status S] [--env E] [--json]` | Recent runs, newest first |
+| `job resume RUN\|latest [--job JOB] [--force]` | Finish publishing a run that failed partway, from its snapshot. `--force` sends again a sink that began and is not safe to resend |
+| `job runs [JOB] [--last N] [--status S] [--env E] [--json]` | Recent runs, newest first, each a `run`, a `replay` or a `what-if` (given a fixture, `--data`, `--from-run` or `--patches`) |
 | `job show RUN\|latest\|prev [--json]` | One run's record |
 | `job diff A B [--samples N] [--atol X]` | How two runs' writes differ. Exits 5 on a difference |
-| `job regress JOB [--last N] [--samples N] [--atol X]` | Replay the last published runs; exits 5 when any changed, 1 when any failed; runs saved without frames are skipped |
-| `job doctor JOB` | Whether the job can run here: its contract, params, SQL files, sources, destination tables and snapshot root |
-| `job manifest [JOB ...] [--image IMAGE] [--repo NAME] [--output FILE]` | The repo's `manifest.json` for a scheduler |
+| `job regress JOB [--last N] [--samples N] [--atol X]` | Replay the last published runs (not replays or what-ifs); exits 5 when any changed, 1 when any failed; runs saved without frames are skipped |
+| `job doctor JOB` | Whether the job can run here, in `dev` unless `FI_ENVIRONMENT` says otherwise: its contract, params, SQL files, that each source and destination can open (defined, its variables set), destination tables and snapshot root |
+| `job manifest [JOB ...] [--image IMAGE] [--repo NAME] [--output FILE]` | The repo's `manifest.json` for a scheduler; export it with `FI_ENVIRONMENT=prod`, whose variables and secrets it lists |
 | `job ddl JOB --dialect mssql\|oracle`, `job ddl --ledger [TABLE] --dialect ...` | `CREATE TABLE` for a job's tables, or the ledger |
 | `job new repo NAME JOB [--template lean\|full]`, `job new job NAME [--template ...]` | A job repo, or a job in this one |
 | `job list` | The jobs the installed packages list |
 | `job docs [PAGE]` | The docs, on stdout alone |
 
 `--fixture` answers the inputs from the job's `tests/fixture`, runs in `dev` unless `FI_ENVIRONMENT` says otherwise,
-and takes the fixture's `as_of_date` from its `fixture.json`. `--from-run` answers every input from a saved run, and
-is refused in `prod`. A run without `--as-of` or `--interval` has no interval: a query that names `as_of_date` then
-fails before anything is read.
+and takes the fixture's `as_of_date` from its `fixture.json`. `--from-run` answers every input from a saved run, for
+its interval unless `--as-of` or `--interval` says another, and is refused in `prod`. A run without `--as-of` or
+`--interval` has no interval: a query that names `as_of_date` then fails before anything is read.
+
+`latest` and `prev` name the newest original run and the one before it: a replay and a what-if are never either, so
+`job replay latest` compares against what production ran. Name a fixture run by its id, from `job runs`.
 
 ## Exit codes
 
@@ -40,7 +43,14 @@ fails before anything is read.
 
 Every run writes its phase as it goes (`started`, `loaded`, `publishing`, `done`) with `fi_job_contract`'s
 `TerminationTracker`, to `JOB_STATUS_PATH`, else `/dev/termination-log`. Once publishing has begun, it never
-reports that nothing was written.
+reports that nothing was written. Its `recover_cmd` is `job resume RUN` while that can finish the run's publish,
+from the moment publishing begins, so a process killed mid-publish leaves it too; otherwise it is empty. SIGTERM
+stops a run with exit 1, as its status says. `job replay` and `job regress` write no termination status.
+
+**A stale `publish.lock`.** One process publishes a run at a time: `job run --publish` and `job resume` hold
+`publish.lock` in the run's folder. A process killed without unwinding leaves it, and `job resume` then refuses,
+naming the host and pid that held it. Check that the process is gone, check each destination the record shows
+`partial`, then delete the file and resume.
 
 ## Settings
 
@@ -91,6 +101,7 @@ SNAPSHOT_ROOT/JOB/RUN_ID/
   run.json                          the record: request, inputs, outputs, reasons, publishes, exit code
   params.json                       the params as read
   inputs/NAME.parquet               each input as loaded
+  shadow/NAME.parquet               where an input's shadow provider differed from it
   outputs/NAME/OPERATION.parquet    each output's rows: upsert, insert_new, insert, delete_matching
 ```
 

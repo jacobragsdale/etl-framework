@@ -11,10 +11,11 @@ import httpx
 from fi_core.logs import utc_now
 from fi_core.meta import to_meta_spec
 from fi_job_contract.alerts import AlertEvent, AlertPayload, AlertSeverity, format_slack_payload
-from fi_job_contract.exit_codes import EXIT_INVALID_DATA, EXIT_OK, EXIT_PARTIAL_PUBLISH
+from fi_job_contract.exit_codes import EXIT_OK
 
 from job_framework.contract import Job
 from job_framework.manifest import produced, retry_safe
+from job_framework.runs import resumable
 from job_framework.snapshots import RunRecord
 
 log = logging.getLogger(__name__)
@@ -34,7 +35,7 @@ def alert(job: Job, record: RunRecord) -> Alert:
             event, severity = "check_failed", "error"
         case _:
             event, severity = "failure", "critical" if job.meta.tier == "critical" else "error"
-    recover = f"job resume {record.run_id}" if code == EXIT_PARTIAL_PUBLISH else f"job replay {record.run_id}" if record.frames_saved and code in {EXIT_INVALID_DATA, 1} else None
+    recover = f"job resume {record.run_id}" if resumable(record) else None  # as the termination status says
     summary = record.error or ("; ".join(record.reasons[:3]) if record.reasons else f"{job.name} {record.status}")
     return AlertPayload.from_meta(
         job=job.name, run_id=record.run_id, severity=severity, event=event, exit_code=code, summary=summary, retry_safe=retry_safe(job),

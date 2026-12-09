@@ -5,8 +5,9 @@ records it. `Append()` keeps its guard out of the drop zone, in `_job_framework/
 destination's root, one line per publish, and refuses an interval it holds unless the run says `again`.
 
 Records are POSTed by `fi_core.http.HttpPoster`, with an `Idempotency-Key` that is the same for the same rows of the
-same interval, so an idempotent endpoint applies a rerun once. A failure of an endpoint that is not idempotent leaves
-what it applied unknown, so it is recorded as partial, and `job resume` refuses it without `--force`."""
+same interval, so an idempotent endpoint applies a rerun once. A sink that raised is recorded as partial, since what
+it wrote is unknown, and `job resume` refuses one that is not rerun-safe (an endpoint that is not idempotent, or an
+`Append()` file) without `--force`."""
 
 import hashlib
 import json
@@ -28,7 +29,7 @@ from job_framework.changes import Writes
 from job_framework.interval import Interval
 from job_framework.outputs import Append, FileSink, HttpSink
 from job_framework.params import Model
-from job_framework.publish import Opener, Publication, PublishRefusedError, failed
+from job_framework.publish import Opener, Publication, PublishRefusedError
 from job_framework.snapshots import PublishRecord
 
 log = logging.getLogger(__name__)
@@ -120,13 +121,7 @@ def publish_http(publication: Publication, name: str, sink: HttpSink, writes: Wr
             msg = f'{name} posts records, and destination {sink.destination} is a {type(opened).__name__}: give it kind = "http"'
             raise RunError(msg)
         poster = HttpPoster(opened, formatted(sink.path, publication), idempotent=sink.idempotent, batch_size=sink.batch_size, format_body=sink.format_body, clock=publication.clock)
-        try:
-            requests = poster.send(rows, idempotency_key=idempotency_key(publication, name, rows))
-        except Exception as error:
-            if sink.idempotent:
-                raise
-            log.exception("could not publish %s; what the endpoint applied is unknown", name)
-            return failed(publication, error, status="partial")
+        requests = poster.send(rows, idempotency_key=idempotency_key(publication, name, rows))
         logged["rows"], logged["requests"] = rows.num_rows, requests
     return PublishRecord(status="committed", at=publication.clock(), counts={name: {"sent": rows.num_rows, "requests": requests}})
 
