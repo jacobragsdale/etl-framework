@@ -142,8 +142,8 @@ forbidden_modules = [
     "job_framework.manifest", "job_framework.new", "job_framework.publish", "job_framework.runs",
     "job_framework.runtime", "job_framework.sinks", "job_framework.snapshots", "job_framework.testing",
     "fi_core.data.loader", "fi_core.data.layers", "fi_core.storage", "fi_core.files", "fi_core.http", "fi_core.drivers",
-    "fi_core.environments", "fi_core.logs", "fi_core.manifest", "fi_core.testing",
-    "mssql_python", "oracledb", "httpx", "openpyxl",
+    "fi_core.environments", "fi_core.logs", "fi_core.manifest", "fi_core.testing", "fi_core.io", "fi_core.auth", "fi_core.cli",
+    "mssql_python", "oracledb", "httpx", "openpyxl", "azure", "msal", "truststore",
 ]
 ignore_imports = [
     "job_framework -> job_framework.api",  # `jf.run` and `jf.replay` load on first use, which job code never makes

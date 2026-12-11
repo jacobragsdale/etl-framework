@@ -38,11 +38,14 @@ from job_framework.publish import Opener
 
 FORBIDDEN = (
     *(f"job_framework.{name}" for name in ("alerts", "api", "cli", "doctor", "manifest", "new", "publish", "runs", "runtime", "sinks", "snapshots", "testing")),
-    *(f"fi_core.{name}" for name in ("data.loader", "data.layers", "drivers", "environments", "files", "http", "storage")),
+    *(f"fi_core.{name}" for name in ("auth", "cli", "data.loader", "data.layers", "drivers", "environments", "files", "http", "io", "storage")),
+    "azure",
     "httpx",
+    "msal",
     "mssql_python",
     "oracledb",
     "openpyxl",
+    "truststore",
 )
 """What a job's module may not reach through its imports: everything that reads, writes or opens a connection."""
 _BIND = re.compile(r"%\((\w+)\)s")
