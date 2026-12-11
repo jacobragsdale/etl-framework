@@ -3,10 +3,11 @@ when something fails after the snapshot exists, and a `recover_cmd` only while `
 
 import logging
 import signal
+import socket
 import sys
 from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -15,9 +16,11 @@ from typing import Annotated, Literal
 import httpx
 import pyarrow as pa
 import pytest
-from builders import CLOCK, DAY, PRICES_SQL, AppendOutputs, FakeSql, Harness, Price, PriceInputs, harness, price_job, prices
+from builders import CLOCK, DAY, META, PRICES_SQL, AppendOutputs, FakeSql, Harness, Price, PriceInputs, PriceOutputs, harness, module, price_job, prices
 from fi_core.data import Bind, Source
 from fi_core.data.loader import Loader
+from fi_core.environments import Environment
+from fi_core.errors import ContractError
 from fi_core.files import FileSource
 from fi_core.status import Status, read_status
 from fi_core.storage import Root
@@ -25,7 +28,7 @@ from fi_core.storage import Root
 import job_framework as jf
 from job_framework import cli, ddl, runs, snapshots
 from job_framework.contract import Job, JobError
-from job_framework.testing import _state
+from job_framework.testing import ContractTests, _state
 
 
 class Killed(BaseException):
@@ -379,3 +382,182 @@ def test_a_record_reads_its_inputs_as_fi_core_records_them(tmp_path: Path) -> No
     result = harness(tmp_path).run(price_job(tmp_path, Inputs=PriceInputs))
     assert result.record.inputs["prices"].source == "db"
     assert result.record.inputs["prices"].rows == 2
+
+
+def test_resume_honors_again_sets_recover_cmd_rejects_drift_and_drops_frames(tmp_path: Path) -> None:
+    class AppendingPair(jf.Outputs):
+        daily_prices = jf.Table(Price, destination="warehouse", table="daily_prices", key=("security_id", "price_date"), write=jf.ReplaceWhere(date="price_date"))
+        history = jf.FileSink(Price, destination="files", path="history.parquet", write=jf.Append())
+
+    job = writing(tmp_path, AppendingPair)
+    rig = harness(tmp_path)
+    assert rig.run(job, publish=True).record.status == "published"
+
+    # Second run with again=True and snapshot_mode="on_failure" fails on files after warehouse commits -> partial, frames kept
+    rig.broken.add("files")
+    partial = rig.run(job, publish=True, again=True, snapshot_mode="on_failure")
+    assert partial.record.status == "partial"
+    assert partial.record.again is True
+    assert partial.record.frames_saved is True
+    assert partial.snapshot is not None
+    assert (partial.snapshot.root / "outputs").exists()
+
+    # Drift checks: removed output or changed output kind refused
+    class Smaller(jf.Outputs):
+        daily_prices = jf.Table(Price, destination="warehouse", table="daily_prices", key=("security_id", "price_date"), write=jf.ReplaceWhere(date="price_date"))
+
+    class KindChanged(jf.Outputs):
+        daily_prices = jf.Table(Price, destination="warehouse", table="daily_prices", key=("security_id", "price_date"), write=jf.ReplaceWhere(date="price_date"))
+        history = jf.Table(Price, destination="files", table="history", write=jf.Append())
+
+    with pytest.raises(JobError, match="outputs changed"):
+        runs.resume(writing(tmp_path, Smaller), partial.snapshot, rig.runtime())
+    with pytest.raises(JobError, match="written as"):
+        runs.resume(writing(tmp_path, KindChanged), partial.snapshot, rig.runtime())
+
+    # Without --force, partial non-rerun-safe file:history is refused
+    with pytest.raises(JobError, match="--force"):
+        runs.resume(job, partial.snapshot, rig.runtime())
+
+    # If resume fails again while files is still broken, status records side_effects="partial" and recover_cmd
+    status_file = tmp_path / "resume_status.json"
+    still_partial = runs.resume(job, partial.snapshot, rig.runtime(), force=True, status_path=status_file)
+    assert still_partial.status == "partial"
+    assert (status(status_file).side_effects, status(status_file).recover_cmd) == ("partial", f"job resume {partial.record.run_id}")
+
+    # Recover files: resume remembers record.again=True, finishes append, and drops frames for on_failure mode
+    rig.broken.clear()
+    finished = runs.resume(job, partial.snapshot, rig.runtime(), force=True, status_path=status_file)
+    assert finished.status == "published"
+    assert finished.frames_saved is False
+    assert not (partial.snapshot.root / "inputs").exists()
+    assert not (partial.snapshot.root / "outputs").exists()
+    assert Root.at(tmp_path / "files" / "history.parquet").read_arrow_table().num_rows == 4
+
+
+@dataclass
+class FakeTableHandle:
+    name: str
+    existing: Mapping[str, list[str]]
+    applied: list[str]
+
+    def describe(self) -> list[str] | None:
+        return self.existing.get(self.name)
+
+
+@dataclass
+class FakeWriter:
+    existing: Mapping[str, list[str]]
+    applied: list[str] = field(default_factory=list)
+
+    def table(self, name: str, _row: object = None, _key: object = None) -> FakeTableHandle:
+        return FakeTableHandle(name, self.existing, self.applied)
+
+
+@dataclass
+class FakeSqlDestination:
+    existing: Mapping[str, list[str]]
+
+    @contextmanager
+    def writing(self) -> Generator[FakeWriter]:
+        yield FakeWriter(self.existing)
+
+
+def test_preflight_checks_destination_kind_mismatches_and_ledger_table(tmp_path: Path) -> None:
+    rig = harness(tmp_path)
+    # Table output pointed at a kind="file" destination fails before loading
+    bad_table_env = Environment("dev", "environments.toml", destinations={"warehouse": {"kind": "file", "root": str(tmp_path / "wh")}})
+    rt = runs.Runtime(bad_table_env, rig.snapshots, open_loader=rig.loader, open_destination=rig.destination)
+    res = runs.run(price_job(tmp_path), runs.Request(interval=jf.Interval.day(DAY), publish=True), rt)
+    assert (res.exit_code, rig.sql.events) == (1, [])
+    assert any("kind" in reason for reason in res.record.reasons)
+
+    # FileSink pointed at a kind="parquet-table" destination fails before loading
+    class FileJob(jf.Outputs):
+        report = jf.FileSink(Price, destination="files", path="out.csv", write=jf.Replace())
+
+    bad_file_env = Environment("dev", "environments.toml", destinations={"files": {"kind": "parquet-table", "root": str(tmp_path / "files")}})
+    rt_file = runs.Runtime(bad_file_env, rig.snapshots, open_loader=rig.loader, open_destination=rig.destination)
+    res_file = runs.run(writing(tmp_path, FileJob), runs.Request(interval=jf.Interval.day(DAY), publish=True), rt_file)
+    assert (res_file.exit_code, rig.sql.events) == (1, [])
+    assert any("kind" in reason for reason in res_file.record.reasons)
+
+    # Non-Parquet destination with missing ledger table fails check_destinations pointing to job ddl --ledger
+    fake_dest = FakeSqlDestination(existing={})
+    rt_ledger = runs.Runtime(None, rig.snapshots, open_loader=rig.loader, open_destination=lambda _n: nullcontext(fake_dest))
+    problems = runs.check_destinations(price_job(tmp_path).outputs.declared(), rt_ledger, publishing=True)
+    assert any("job ddl --ledger" in item for item in problems)
+
+
+def test_publish_checks_overlap_on_all_tables_before_committing_first(tmp_path: Path) -> None:
+    class TwoTables(jf.Outputs):
+        first = jf.Table(Price, destination="warehouse", table="first_prices", key=("security_id", "price_date"), write=jf.ReplaceWhere(date="price_date"))
+        second = jf.Table(Price, destination="warehouse", table="second_prices", write=jf.Append())
+
+    job = writing(tmp_path, TwoTables)
+    rig = harness(tmp_path)
+    assert rig.run(job, publish=True).record.status == "published"
+
+    # Change data for second run; second table's Append() refuses overlapping interval -> first table must stay untouched!
+    rig.sql = FakeSql({PRICES_SQL: prices(("XS9", DAY, "500"))})
+    refused = rig.run(job, publish=True)
+    assert refused.exit_code == 5
+    assert rig.table("first_prices").column("security_id").to_pylist() == ["XS1", "XS2"]
+    assert rig.table("second_prices").num_rows == 2
+
+
+def test_contract_tests_oracle_binds_xlsx_idempotency_and_audit_no_io(tmp_path: Path) -> None:
+    oracle_sql = "-- %(bogus)s\nSELECT 'HH24:MI' AS fmt, security_id, price_date, close FROM prices WHERE price_date = :as_of_date"
+    fixture_dir = tmp_path / "tests" / "fixture"
+    fixture_dir.mkdir(parents=True)
+    (fixture_dir / "fixture.json").write_text('{"as_of_date": "2026-11-05"}\n', encoding="utf-8")
+    (fixture_dir / "prices.csv").write_text("security_id,price_date,close\nXS1,2026-11-05,101.5\n", encoding="utf-8")
+
+    class OracleInputs(jf.Inputs):
+        prices = jf.Query(Price, source="db", sql=oracle_sql, empty="allow")
+
+    class WorkbookOutputs(jf.Outputs):
+        book = jf.FileSink(Price, destination="files", path="prices_{as_of_date}.xlsx", write=jf.Replace())
+
+    ok_mod = module(tmp_path, Meta=META, Inputs=OracleInputs, Outputs=WorkbookOutputs, transform=lambda i: WorkbookOutputs(book=i.prices))
+
+    class OkContract(ContractTests):
+        job = ok_mod
+
+    suite = OkContract()
+    suite.check_sql()
+    suite.check_fixture(tmp_path / "run_ok")
+    suite.check_idempotency(tmp_path / "idem_xlsx")
+
+    # Append job idempotency verifies 2nd publish exits 5 and leaves destinations unchanged
+    append_mod = module(tmp_path, Meta=META, Inputs=OracleInputs, Outputs=AppendOutputs, transform=lambda i: AppendOutputs(daily_prices=i.prices))
+
+    class AppendContract(ContractTests):
+        job = append_mod
+
+    AppendContract().check_idempotency(tmp_path / "idem_append")
+
+    # Bad sink placeholder fails check_sql
+    class BadSinkOutputs(jf.Outputs):
+        book = jf.FileSink(Price, destination="files", path="prices_{unknown_key}.csv", write=jf.Replace())
+
+    bad_sink_mod = module(tmp_path, Meta=META, Inputs=OracleInputs, Outputs=BadSinkOutputs, transform=lambda i: BadSinkOutputs(book=i.prices))
+
+    class BadSinkContract(ContractTests):
+        job = bad_sink_mod
+
+    with pytest.raises(ContractError, match="unknown_key"):
+        BadSinkContract().check_sql()
+
+    # audit_no_io blocks socket I/O inside transform during check_fixture
+    def sneaky(i: OracleInputs) -> PriceOutputs:
+        socket.getaddrinfo("contoso.com", 443)
+        return PriceOutputs(daily_prices=i.prices)
+
+    sneaky_mod = module(tmp_path, Meta=META, Inputs=OracleInputs, Outputs=PriceOutputs, transform=sneaky)
+
+    class SneakyContract(ContractTests):
+        job = sneaky_mod
+
+    with pytest.raises(ContractError, match="I/O"):
+        SneakyContract().check_fixture(tmp_path / "sneaky")

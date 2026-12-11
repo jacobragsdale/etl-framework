@@ -1,14 +1,20 @@
 import json
+import threading
+import time
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
+from typing import Annotated, Literal
 
 import httpx
+import pyarrow as pa
 import pytest
-from builders import DAY, Harness, Price, harness, price_job
+from builders import CLOCK, DAY, Harness, Price, harness, price_job
 from fi_core.files import read_file
-from fi_core.storage import Root
+from fi_core.storage import Root, held
 
 import job_framework as jf
-from job_framework import runs
+from job_framework import changes, publish, runs, sinks
 from job_framework.contract import Job, JobError
 
 
@@ -89,3 +95,69 @@ def test_a_noop_destination_is_skipped(tmp_path: Path) -> None:
     assert result.record.publishes["http:feed"].status == "skipped"
     assert result.record.status == "published"
     assert DAY.isoformat() in (result.record.interval or "")
+
+
+def test_append_file_sink_waits_for_target_lock_and_cleans_up(tmp_path: Path) -> None:
+    rig = harness(tmp_path)
+    job = job_writing(tmp_path, Ledger)
+    files_root = Root.at(tmp_path / "files")
+    lock_path = sinks._target_lock(files_root, "history.parquet")  # noqa: SLF001 -- verifying the exact target lock path
+    acquired = threading.Event()
+    released_at: list[float] = []
+
+    def hold_briefly() -> None:
+        with held(lock_path):
+            acquired.set()
+            time.sleep(0.08)
+            released_at.append(time.monotonic())
+
+    holder = threading.Thread(target=hold_briefly)
+    holder.start()
+    assert acquired.wait(timeout=2.0)
+    result = rig.run(job, publish=True)
+    finished_at = time.monotonic()
+    holder.join(timeout=2.0)
+    assert result.record.status == "published"
+    assert released_at
+    assert finished_at >= released_at[0]
+    assert not lock_path.exists()
+
+
+def test_publish_file_writes_schema_typed_empty_file_when_insert_is_none(tmp_path: Path) -> None:
+    rig = harness(tmp_path)
+    sink = jf.FileSink(Price, destination="files", path="empty.parquet", write=jf.Replace())
+    pub = publish.Publication(job="contoso_job", run_id="r1", interval=jf.Interval.day(DAY), again=False, version=jf.VERSION, clock=lambda: CLOCK)
+    record = sinks.publish_file(pub, "report", sink, changes.Writes(), rig.destination)
+    assert record.status == "committed"
+    saved = Root.at(tmp_path / "files" / "empty.parquet").read_arrow_table()
+    assert saved.num_rows == 0
+    assert saved.column_names == ["security_id", "price_date", "close"]
+
+
+def test_append_parquet_matches_schema_with_literal_columns_and_streams_idempotency_key(tmp_path: Path) -> None:
+    class QuoteRow(jf.Row):
+        security_id: Annotated[str, jf.MaxLength(12)]
+        price_date: date
+        close: Annotated[Decimal, jf.Precision(18, 6)]
+        side: Literal["bid", "ask"]
+
+    class QuoteLedger(jf.Outputs):
+        quotes = jf.FileSink(QuoteRow, destination="files", path="quotes.parquet", write=jf.Append())
+
+    job = price_job(tmp_path, Outputs=QuoteLedger, transform=lambda i: QuoteLedger(quotes=i.prices.assign(side="bid")))
+    rig = harness(tmp_path)
+    assert rig.run(job, publish=True).record.status == "published"
+    existing = Root.at(tmp_path / "files" / "quotes.parquet").read_arrow_table()
+    assert sinks._matches_schema(existing, QuoteRow)  # noqa: SLF001 -- verifying schema-match fast path
+    assert rig.run(job, publish=True, again=True).record.status == "published"
+    assert Root.at(tmp_path / "files" / "quotes.parquet").read_arrow_table().num_rows == 4
+
+    # Streaming idempotency_key: 0 rows and >1024 rows are deterministic
+    pub = publish.Publication(job="contoso_job", run_id="r1", interval=jf.Interval.day(DAY), again=False, version=jf.VERSION, clock=lambda: CLOCK)
+    empty_table = pa.table({"security_id": pa.array([], pa.string())})
+    assert sinks.idempotency_key(pub, "feed", empty_table) == sinks.idempotency_key(pub, "feed", empty_table)
+    big = pa.table({"security_id": [f"XS{i}" for i in range(1500)]})
+    k1 = sinks.idempotency_key(pub, "feed", big)
+    k2 = sinks.idempotency_key(pub, "feed", big)
+    assert k1 == k2
+    assert k1 != sinks.idempotency_key(pub, "feed", empty_table)

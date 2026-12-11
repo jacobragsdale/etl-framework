@@ -6,20 +6,23 @@ datetime, a value that would round, or a null the row forbids stops the run). Th
 key repeats in what the run writes, every row an insert adds is one its delete covers (so a rerun cannot add it twice),
 and a delete that matches on values has no nulls, which would match nothing."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pyarrow as pa
-from fi_core.data import Row, columns, conform, frame
+from fi_core.data import Column, Row, columns, conform, frame
 from fi_core.data.row import convert_column
-from fi_core.errors import InvalidData
+from fi_core.errors import InvalidData, SchemaError
 
 from job_framework.interval import Interval
 from job_framework.outputs import Append, Changes, Delete, FileSink, HttpSink, InsertNew, Manual, Output, Outputs, Range, Replace, ReplaceWhere, TableOutput, Upsert
 
 OPERATIONS = ("upsert", "insert_new", "insert")
+_OFFSET = re.compile(r"[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}(?::?\d{2})?)$")
 
 
 @dataclass(frozen=True, eq=False)
@@ -74,7 +77,7 @@ def plan(outputs: Outputs, interval: Interval | None) -> dict[str, Planned]:
 def _plan(name: str, output: Output, value: pd.DataFrame | Changes, interval: Interval | None) -> Planned:
     try:
         writes = _conformed(name, output.row, build(output, value, interval))
-    except (InvalidData, ValueError, TypeError) as error:
+    except (InvalidData, ValueError, TypeError, LookupError) as error:
         return Planned(name, output, None, [f"{name}: {error}"])
     return Planned(name, output, writes, [f"{name}: {reason}" for reason in check(output, writes)])
 
@@ -98,7 +101,13 @@ def build(output: Output, value: pd.DataFrame | Changes, interval: Interval | No
                     msg = f"ReplaceWhere({column!r}) replaces the run's interval, and this run has none: give it --as-of or --interval"
                     raise ValueError(msg)
                 within = Range(column, interval.start, interval.end)
-            return Changes(delete=Delete(within, value[list(matching)] if matching else None), insert=value)
+            match_frame: pd.DataFrame | None = None
+            if matching:
+                if missing := [col for col in matching if col not in value.columns]:
+                    msg = f"{output.target}: ReplaceWhere(matching=...) needs columns {missing}, which the returned frame does not have"
+                    raise SchemaError(msg, reasons=(msg,))
+                match_frame = value[list(matching)]
+            return Changes(delete=Delete(within, match_frame), insert=value)
         case Upsert(), pd.DataFrame():
             return Changes(upsert=value)
         case InsertNew(), pd.DataFrame():
@@ -113,6 +122,7 @@ def _conformed(name: str, row: type[Row], changes: Changes) -> Writes:
     are collected, so one `InvalidData` names them all."""
     problems: list[str] = []
     failures: list[pd.DataFrame] = []
+    by_name = {column.name: column for column in columns(row)}
 
     def conformed(data: pd.DataFrame | None, operation: str) -> pa.Table | None:
         if data is None:
@@ -127,11 +137,16 @@ def _conformed(name: str, row: type[Row], changes: Changes) -> Writes:
 
     removal = None
     if (delete := changes.delete) is not None:
+        if delete.within is not None:
+            if (column := by_name.get(delete.within.column)) is None:
+                problems.append(f"{name}'s delete: {row.__name__} has no column {delete.within.column!r}")
+            elif column.kind not in {"date", "datetime"}:
+                problems.append(f"{name}'s delete: Range({delete.within.column!r}) needs a date or datetime column of {row.__name__}, not {column.kind}")
         matching = None
         if delete.matching is not None:
             try:
                 matching = _distinct(_columns(row, delete.matching, name=f"{name}'s delete"))
-            except (InvalidData, KeyError, TypeError, ValueError) as error:
+            except (InvalidData, LookupError, TypeError, ValueError) as error:
                 problems.append(str(error))
         removal = Removal(delete.within, matching)
     writes = Writes(removal, conformed(changes.upsert, "upsert"), conformed(changes.insert_new, "insert_new"), conformed(changes.insert, "insert"))
@@ -141,34 +156,86 @@ def _conformed(name: str, row: type[Row], changes: Changes) -> Writes:
 
 
 def _columns(row: type[Row], data: pd.DataFrame, *, name: str) -> pa.Table:
-    """Some of a row's columns, each converted as `conform` converts it."""
+    """Some of a row's columns, each converted as `conform(..., naive='reject')` converts it."""
+    by_name = {column.name: column for column in columns(row)}
+    names = [str(column) for column in data.columns]
+    if unknown := [col for col in names if col not in by_name]:
+        msg = f"{name}: {row.__name__} has no columns {unknown}; its columns are {list(by_name)}"
+        raise SchemaError(msg, reasons=(msg,))
     table = pa.Table.from_pandas(data, preserve_index=False)
-    return pa.table({str(column): convert_column(row, str(column), table.column(str(column)), name=name) for column in table.column_names})
+    converted: dict[str, pa.Array] = {}
+    for col_name in table.column_names:
+        values = table.column(col_name)
+        column = by_name[col_name]
+        if column.kind == "datetime":
+            _reject_naive(values, column, name=name)
+        converted[col_name] = convert_column(row, col_name, values, name=name)
+    return pa.table(converted)
+
+
+def _reject_naive(values: pa.ChunkedArray, column: Column, *, name: str) -> None:
+    kind = values.type
+    if pa.types.is_timestamp(kind) and kind.tz is None:
+        msg = f"{name}.{column.name}: naive datetimes where aware ones are expected: give them a timezone"
+        raise SchemaError(msg, reasons=(msg,))
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_string_view(kind):
+        bad = [item for item in values.to_pylist() if isinstance(item, str) and not _OFFSET.search(item)]
+        if bad:
+            msg = f"{name}.{column.name}: {bad[0]!r} has no timezone offset: give it a timezone"
+            raise InvalidData(msg, reasons=(msg,))
 
 
 def _distinct(table: pa.Table) -> pa.Table:
     return table.group_by(table.column_names, use_threads=False).aggregate([]) if table.num_columns else table
 
 
-def check(output: Output, writes: Writes) -> list[str]:
+def check(output: Output, writes: Writes) -> list[str]:  # noqa: C901, PLR0912 -- every output-level invariant checked in order
     """Why the run may not make `writes` to `output`, beyond its row."""
     reasons: list[str] = []
-    present = {operation: frame(table) for operation, table in writes.tables().items() if operation in OPERATIONS}
-    if output.key and present:
-        keys = pd.concat([data[list(output.key)] for data in present.values()], ignore_index=True)
-        repeated = keys[keys.duplicated(keep=False)].reset_index(drop=True)
-        if len(repeated):
-            reasons.append(f"{len(repeated.drop_duplicates())} keys appear more than once in what the run writes, such as {_example(repeated)}")
+    if not output.key and (writes.upsert is not None or writes.insert_new is not None):
+        ops = [op for op, table in (("upsert", writes.upsert), ("insert_new", writes.insert_new)) if table is not None]
+        reasons.append(f"{', '.join(ops)} matches rows by key, and {output.target} declares no key: give key=('id', ...)")
+    if output.key:
+        key_cols = list(output.key)
+        key_tables = [table.select(key_cols) for op, table in writes.tables().items() if op in OPERATIONS and table.num_rows > 0]
+        if key_tables:
+            keys = pd.concat([frame(table) for table in key_tables], ignore_index=True)
+            repeated = keys[keys.duplicated(keep=False)].reset_index(drop=True)
+            if len(repeated):
+                reasons.append(f"{len(repeated.drop_duplicates())} keys appear more than once in what the run writes, such as {_example(repeated)}")
     if (delete := writes.delete) is not None:
-        if delete.within is not None and delete.within.start >= delete.within.end:
-            reasons.append(f"the delete's range starts at {delete.within.start}, not before its end {delete.within.end}")
+        by_name = {column.name: column for column in columns(output.row)}
+        valid_within = True
+        if (within := delete.within) is not None:
+            column = by_name.get(within.column)
+            if column is None:
+                reasons.append(f"the delete's range names {within.column!r}, which {output.row.__name__} does not have")
+                valid_within = False
+            elif column.kind not in {"date", "datetime"}:
+                reasons.append(f"the delete's range column {within.column!r} is {column.kind}, not date or datetime")
+                valid_within = False
+            elif within.start >= within.end:
+                reasons.append(f"the delete's range starts at {within.start}, not before its end {within.end}")
+            elif column.kind == "datetime" and column.zone is not None:
+                zone = ZoneInfo(column.zone)
+                wall_start = within.start.astimezone(zone).replace(tzinfo=None)
+                wall_end = within.end.astimezone(zone).replace(tzinfo=None)
+                if wall_start >= wall_end:
+                    reasons.append(f"the delete's range {within.start}..{within.end} crosses a DST fall-back in {column.zone} where local wall time {wall_start} is not before {wall_end}")
         if delete.matching is not None:
             if not delete.matching.num_columns:
                 reasons.append("the delete matches on no columns: Delete() with neither within nor matching deletes every row")
             elif nulls := sum(delete.matching.column(column).null_count for column in delete.matching.column_names):
                 reasons.append(f"the delete matches on {nulls} nulls, which match nothing")
-        if "insert" in present and len(uncovered := uncovered_rows(output.row, present["insert"], delete)):
-            reasons.append(f"{len(uncovered)} inserted rows are outside what the delete removes, so a rerun would insert them twice, such as {_example(uncovered)}")
+        if valid_within and writes.insert is not None and writes.insert.num_rows > 0 and (delete.within is not None or delete.matching is not None):
+            needed: list[str] = []
+            if delete.within is not None and delete.within.column in writes.insert.column_names:
+                needed.append(delete.within.column)
+            if delete.matching is not None:
+                needed.extend(col for col in delete.matching.column_names if col not in needed and col in writes.insert.column_names)
+            projected = frame(writes.insert.select(needed)) if needed else pd.DataFrame(index=pd.RangeIndex(writes.insert.num_rows))
+            if len(uncovered := uncovered_rows(output.row, projected, delete)):
+                reasons.append(f"{len(uncovered)} inserted rows are outside what the delete removes, so a rerun would insert them twice, such as {_example(uncovered)}")
     return reasons
 
 
@@ -225,7 +292,7 @@ def conformed_outputs(outputs: type[Outputs], planned: Mapping[str, Planned]) ->
         if entry.writes is None:
             return None
         writes = entry.writes
-        if isinstance(entry.output, TableOutput) and isinstance(entry.output.write, Manual):
+        if entry.output.is_manual:
             delete = None
             if writes.delete is not None:
                 delete = Delete(writes.delete.within, frame(writes.delete.matching) if writes.delete.matching is not None else None)
@@ -234,27 +301,3 @@ def conformed_outputs(outputs: type[Outputs], planned: Mapping[str, Planned]) ->
             main = writes.main()
             values[name] = frame(main) if main is not None else pd.DataFrame()
     return outputs(**values)
-
-
-def describe(output: Output, writes: Writes | None) -> dict[str, object]:
-    """What one output's writes do, for the run's record and its log."""
-    found: dict[str, object] = {"kind": _kind(output), "destination": output.destination, "target": output.target}
-    if isinstance(output, TableOutput | FileSink):
-        found["write"] = type(output.write).__name__
-    if writes is None:
-        return found
-    if writes.delete is not None:
-        parts = []
-        if writes.delete.within is not None:
-            parts.append(f"{writes.delete.within.column} in {Interval(writes.delete.within.start, writes.delete.within.end)}")
-        if writes.delete.matching is not None:
-            parts.append(f"{writes.delete.matching.num_rows} values of ({', '.join(writes.delete.matching.column_names)})")
-        found["delete"] = " and ".join(parts) if parts else "every row"
-    for operation, table in writes.tables().items():
-        if operation in OPERATIONS:
-            found[operation] = table.num_rows
-    return found
-
-
-def _kind(output: Output) -> str:
-    return "file" if isinstance(output, FileSink) else "http" if isinstance(output, HttpSink) else "table"

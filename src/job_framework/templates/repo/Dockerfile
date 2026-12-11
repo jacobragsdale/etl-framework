@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 # The image a scheduler runs: `job run JOB --as-of DATE --publish`.
-# Build it with the commit, which every run's snapshot records: docker build --build-arg GIT_SHA=$(git rev-parse HEAD) .
+# Build it with the commit and image ref, which every run's snapshot records:
+#   docker build --build-arg GIT_SHA=$(git rev-parse HEAD) --build-arg IMAGE=contoso.azurecr.io/{repo}:$(git rev-parse --short HEAD) .
 
 # The build stage installs the dependencies. git is here, and not in the image, for a job-framework taken from git.
 FROM python:3.14-slim AS build
@@ -16,6 +17,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project
 COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev
+RUN /app/.venv/bin/ficore auth check-no-desktop
 
 # The image. SQL Server's driver, mssql-python, bundles its ODBC driver, which links against these. tini is the
 # container's first process and passes a stop signal on to job: the first process ignores a signal's default action,
@@ -28,7 +30,8 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build /app /app
 ARG GIT_SHA
-ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 JOB_FRAMEWORK_GIT_SHA=$GIT_SHA
+ARG IMAGE
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 JOB_FRAMEWORK_GIT_SHA=$GIT_SHA JOB_FRAMEWORK_IMAGE=$IMAGE
 USER 10001
 ENTRYPOINT ["tini", "--", "job"]
 CMD ["--help"]

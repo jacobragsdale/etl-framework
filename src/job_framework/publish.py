@@ -28,7 +28,7 @@ from fi_core.logs import failure, timed
 from job_framework import ledger
 from job_framework.changes import Writes, date_bounds
 from job_framework.interval import Interval
-from job_framework.outputs import FileSink, Output, TableOutput
+from job_framework.outputs import Output, TableOutput
 from job_framework.snapshots import PublishRecord
 
 log = logging.getLogger(__name__)
@@ -60,8 +60,9 @@ class Publication:
 
 def keys(outputs: Mapping[str, Output]) -> list[str]:
     """The publishes a run makes, in order: each table destination, then `file:NAME` and `http:NAME` for each sink."""
-    tables = list(dict.fromkeys(output.destination for output in outputs.values() if isinstance(output, TableOutput)))
-    return tables + [f"{'file' if isinstance(output, FileSink) else 'http'}:{name}" for name, output in outputs.items() if not isinstance(output, TableOutput)]
+    tables = list(dict.fromkeys(output.publish_key for output in outputs.values() if isinstance(output, TableOutput)))
+    sinks = [output.publish_key for output in outputs.values() if not isinstance(output, TableOutput)]
+    return tables + sinks
 
 
 def publish(  # noqa: PLR0913 -- what to publish, where, and how to save its progress
@@ -89,10 +90,12 @@ def publish(  # noqa: PLR0913 -- what to publish, where, and how to save its pro
             records[key] = _guarded(publication, key, lambda chosen=chosen, key=key: _publish_tables(publication, key, chosen, writes, open_destination), raised="failed")
         elif kind == "file":
             output = outputs[name]
-            records[key] = _guarded(publication, key, lambda output=output, name=name: sinks.publish_file(publication, name, output, writes[name], open_destination))  # ty: ignore[invalid-argument-type] -- a file key names a FileSink
+            planned = writes.get(name, Writes())
+            records[key] = _guarded(publication, key, lambda output=output, name=name, planned=planned: sinks.publish_file(publication, name, output, planned, open_destination))  # ty: ignore[invalid-argument-type] -- a file key names a FileSink
         else:
             output = outputs[name]
-            records[key] = _guarded(publication, key, lambda output=output, name=name: sinks.publish_http(publication, name, output, writes[name], open_destination))  # ty: ignore[invalid-argument-type] -- an http key names an HttpSink
+            planned = writes.get(name, Writes())
+            records[key] = _guarded(publication, key, lambda output=output, name=name, planned=planned: sinks.publish_http(publication, name, output, planned, open_destination))  # ty: ignore[invalid-argument-type] -- an http key names an HttpSink
         save(records)
         if records[key].status not in {"committed", "skipped"}:
             break
@@ -127,24 +130,43 @@ def _publish_tables(publication: Publication, destination: str, outputs: Mapping
 def _write(publication: Publication, destination: str, opened: Destination, outputs: Mapping[str, TableOutput], writes: Mapping[str, Writes]) -> dict[str, dict[str, int]]:
     counts: dict[str, dict[str, int]] = {}
     entries: list[ledger.Entry] = []
+    missing_ok = isinstance(opened, ParquetDestination)
+    ledger_table = publication.ledger_name(destination)
     with opened.writing() as writer:
-        book = writer.table(publication.ledger_name(destination), ledger.LedgerRow, ledger.KEY)
+        book = writer.table(ledger_table, ledger.LedgerRow, ledger.KEY)
+        check_ledger(book, destination, ledger_table, missing_ok=missing_ok)
         if ledger.published(book, publication.run_id):
             log.info("already published", extra={"destination": destination})
             return {}
+        ready: list[tuple[str, TableOutput, Table, Writes]] = []
         for name, output in outputs.items():
+            planned = writes.get(name, Writes())
             table = writer.table(output.table, output.row, output.key)
-            check_destination(output, table, writes[name], missing_ok=isinstance(opened, ParquetDestination))
-            if not writes[name].rerun_safe and not publication.again and (runs := ledger.overlapping(book, publication.job, name, publication.interval)):
+            check_destination(output, table, planned, missing_ok=missing_ok)
+            if not planned.rerun_safe and not publication.again and (runs := ledger.overlapping(book, publication.job, name, publication.interval)):
                 scope = f"an interval that overlaps {publication.interval}" if publication.interval is not None else "it"
                 msg = f"{name} appends, and runs {', '.join(runs)} already published {scope}: pass --again to insert its rows a second time"
                 raise PublishRefusedError(msg)
-            found = apply(table, output.row, writes[name])
+            ready.append((name, output, table, planned))
+        for name, output, table, planned in ready:
+            found = apply(table, output.row, planned)
             counts[name] = vars(found)
-            entries.append(ledger.Entry(publication.run_id, publication.job, name, output.table, publication.interval, writes[name].rerun_safe, found, publication.clock(), publication.version))
+            entries.append(ledger.Entry(publication.run_id, publication.job, name, output.table, publication.interval, planned.rerun_safe, found, publication.clock(), publication.version))
         ledger.record(book, entries)
         writer.commit()
     return counts
+
+
+def check_ledger(table: Table, destination: str, ledger_table: str, *, missing_ok: bool) -> None:
+    """Refuse a destination whose ledger table is missing or has drifted from `LedgerRow`."""
+    spec = table.describe()
+    if spec is None:
+        if missing_ok:
+            return
+        msg = f"ledger table {ledger_table} does not exist in {destination}: `job ddl --ledger {ledger_table} --dialect ...` prints a CREATE TABLE for it"
+        raise PublishRefusedError(msg)
+    if reasons := check_table(ledger.LedgerRow, spec):
+        raise PublishRefusedError(f"ledger table {ledger_table} in {destination} cannot take LedgerRow:\n" + "\n".join(f"  - {reason}" for reason in dict.fromkeys(reasons)))
 
 
 def check_destination(output: TableOutput, table: Table, writes: Writes | None, *, missing_ok: bool) -> None:

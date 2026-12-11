@@ -79,8 +79,10 @@ class Interval:
 
 def _instant(text: str) -> datetime:
     text = text.strip()
-    if len(text) == len("2026-11-05"):
+    try:
         return datetime.combine(date.fromisoformat(text), time(), UTC)
+    except ValueError:
+        pass
     moment = datetime.fromisoformat(text)
     if moment.tzinfo is None:
         msg = f"{text!r} has no offset: write it as {text}Z for UTC, or with its offset"

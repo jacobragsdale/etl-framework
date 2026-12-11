@@ -18,8 +18,9 @@ already fails to conform: that run exits 5 with the conformance reasons alone.
 
 ## Meta
 
-`jf.Meta(owner, runbook, tier="standard", sla=None, schedule=None, schedules=(), consumes=(), produces=(),
-retry_safe=None, compute_profile=None, timeout_minutes=None, partitioning=None, blast_radius=())`
+`jf.Meta(owner, runbook, tier="standard", sla=None, schedule=None, schedule_timezone="America/New_York", schedules=(),
+consumes=(), produces=(), retry_safe=None, compute_profile=None, timeout_minutes=None, partitioning=None,
+blast_radius=())`
 
 | Field | What |
 |---|---|
@@ -27,9 +28,9 @@ retry_safe=None, compute_profile=None, timeout_minutes=None, partitioning=None, 
 | `runbook` | `jf.Runbook(impact=, upstream=, steps=())`, or its impact alone as a string |
 | `tier` | `"critical"`, `"standard"` or `"best_effort"`; critical needs an `sla` and runbook steps |
 | `sla` | `jf.Sla(deadline=time(7, 30), timezone="America/New_York")`, or `"07:30"` |
-| `schedule` | a 5-field cron; or `schedules=(jf.Schedule(name=, cron=, params=), ...)`; or `consumes` assets |
+| `schedule` | a 5-field cron (in `schedule_timezone`); or `schedules=(jf.Schedule(name=, cron=, timezone=, params=), ...)`; or `consumes` assets |
 | `retry_safe` | None: derived from the outputs; set, it wins |
-| `partitioning` | None: `"daily"` when a query or path names `as_of_date`, else `"none"` |
+| `partitioning` | None: `"daily"` when a query or path names a scope bind (`as_of_date`, `interval_start`, `interval_end`), else `"none"` |
 
 ## Rows
 
@@ -47,14 +48,16 @@ A `jf.Row` is a table's columns, one annotation each. Frames are pandas, by one 
 | `Annotated[Decimal, jf.Precision(p, s)]` | `decimal128(p, s)[pyarrow]` | `decimal128(p, s)` |
 
 No column is ever `object`. Annotations: `jf.MaxLength(n)` for a string, `jf.Precision(p, s)` for a `Decimal`,
-`jf.Zone("America/New_York")` for a naive database `datetime`, `jf.Id` for an id column. Compare a date column with
-`pd.Timestamp(day)`.
+`jf.Zone("America/New_York")` for a naive database `datetime`, `jf.Id` (max 64 chars) and `jf.RunId` for ids, and
+optional display/rollup markers `jf.Format`, `jf.FormatKind`, `jf.Agg`, `jf.Aggregate`, `jf.Step`. Compare a date
+column with `pd.Timestamp(day)`.
 
 ## Inputs
 
-Each attribute of an `Inputs` subclass is a `jf.Dataset`, named by the attribute. On an instance it is a frame:
-`inputs.trades`. `inputs.interval` is the run's `jf.Interval`, and `inputs.as_of_date` its day, or None for a run of
-several days.
+Each attribute of an `Inputs` subclass is a `jf.Dataset`, named by the attribute (shared datasets are copied on
+assignment, never mutated in place). On an instance it is a frame: `inputs.trades`. `inputs.interval` is the run's
+`jf.Interval`, and `inputs.as_of_date` its day, or None for a run of several days. Batch jobs do not pass portfolios,
+so an input `Dataset` that declares `per=` is refused when the job loads.
 
 | Factory | Reads |
 |---|---|
@@ -63,18 +66,20 @@ several days.
 | `jf.Http(row, source=, path=, empty=)` | a JSON API: `method`, `params`, `body`, `records_path`, `paginate=jf.NextLink(...)` or `jf.Cursor(...)`, `max_pages`, `on_404` |
 | `jf.Fetch(row, source=, using=, empty=)` | `using(ctx: jf.FetchContext)`, for an API `Http` cannot describe |
 
-Every factory takes `empty` (`"not_ready"`, `"error"` or `"allow"`), `key`, `rename` (dot-path in the source's
-records to column, as `{"instrument.id": "security_id"}`), `needs` (`{"ids": list[str]}`) and the loader's options
-(`on_invalid`, `max_invalid`, `batch_size`, `timeout`, `max_rows`). `.given(ids=other["column"])` fills a need from
-another input. A query binds `as_of_date`, `interval_start`, `interval_end` and its needs, and nothing else.
+Every factory takes `empty` (`"not_ready"`, `"error"` or `"allow"`), `key`, `rename` (source column or dot-path to
+row field, as `{"instrument.id": "security_id"}`), `needs` (`{"ids": list[str]}`), `extra_columns`, `on_invalid`,
+`max_invalid`, `check` (`(frame)` or `(frame, as_of_date)`), `max_rows` and `cacheable`; `Query`, `Http` and `Fetch`
+also take `batch_on`, `batch_size` and `timeout`. `.given(ids=other["column"])` or `.given(x=jf.compute(fn, other, jf.AS_OF))`
+(or `jf.scope("interval_start")`) fills a need from another input. A query binds `as_of_date`, `interval_start`,
+`interval_end` and its needs, and nothing else. `jf.describe(dataset)` inspects a dataset's schema and metadata.
 
 ## Outputs
 
-| Declaration | Writes |
-|---|---|
-| `jf.Table(row, destination=, table=, write=, key=None)` | a SQL table (mssql, oracle), or a dev `parquet-table` |
-| `jf.FileSink(row, destination=, path=, write=, key=None)` | `.parquet`, `.csv`, `.json`, `.jsonl` or `.xlsx` under a `file` destination; `write` is `jf.Replace()` or `jf.Append()`; `.xlsx` only `Replace()`; `key` matches rows in `job diff` and `job replay` |
-| `jf.HttpSink(row, destination=, path=, idempotent=, batch_size=None, format_body=None)` | records POSTed under an `http` destination |
+| Declaration | Writes | Derived asset URI |
+|---|---|---|
+| `jf.Table(row, destination=, table=, write=, key=None)` | a SQL table (mssql, oracle), or a dev `parquet-table` | `fi://table/<destination>/<table>` |
+| `jf.FileSink(row, destination=, path=, write=, key=None)` | `.parquet`, `.csv`, `.json`, `.jsonl` or `.xlsx` under a `file` destination; `write` is `jf.Replace()` or `jf.Append()`; `.xlsx` only `Replace()`; `key` matches rows in `job diff` and `job replay` | `fi://file/<destination>/<clean_path>` |
+| `jf.HttpSink(row, destination=, path=, idempotent=, batch_size=None, format_body=None)` | records POSTed under an `http` destination | `fi://http/<destination>/<clean_path>` |
 
 A `path` may format the scope: `"prices/{as_of_date}.csv"`. Outputs publish in the order declared, table
 destinations first. The transform returns `Outputs(name=frame, ...)` with every output.
@@ -87,12 +92,20 @@ destinations first. The transform returns `Outputs(name=frame, ...)` with every 
 | `jf.ReplaceWhere(interval=COLUMN, matching=(...))` | the same on a datetime column, and/or rows matching the frame's values |
 | `jf.Upsert()` | update or insert by `key` |
 | `jf.InsertNew()` | insert rows whose `key` is not there |
-| `jf.Manual()` | the transform returns `jf.Changes(delete=jf.Delete(within=jf.Range(...), matching=frame), upsert=, insert_new=, insert=)` |
+| `jf.Manual()` | the transform returns `jf.Changes(delete=jf.Delete(within=jf.Range(...), matching=frame), upsert=, insert_new=, insert=)`; `upsert` and `insert_new` require `key=` |
 
 ## Params
 
 `jf.Params` is a strict, frozen pydantic model. `params/default.json` beside the job is its default, else the class's
-defaults. `job run --params FILE` and `--param key=value` override it; a value parses as JSON where it can.
+defaults. `job run --params FILE` and `--param key=value` (including dotted nested paths like `limits.cap=0.1`)
+override it through `fi_core.params.apply_overrides`: `Decimal` stays exact, `date` parses from ISO text, and
+string-only fields preserve numeric-looking strings such as `"00123"`.
+
+## Standard labels
+
+`jf.RUN_KIND_LABEL`, `jf.SCHEDULE_LABEL`, `jf.TRIGGERED_BY_LABEL`, `jf.ORCHESTRATOR_RUN_ID_LABEL`,
+`jf.REQUEST_ID_LABEL`, `jf.STANDARD_LABELS` and `jf.RunKind` are re-exported from `fi_core.meta`. Scheduled manifest
+entries emit `--label run_kind=scheduled --label schedule=<name>`.
 
 ## Errors and exit codes
 
@@ -140,7 +153,8 @@ assert given.as_of_date == date(2026, 11, 5)
 - `frame(row, *rows, defaults=None)`: a row's frame, conformed as a load conforms it.
 - `inputs(Inputs, as_of=None, interval=None, **frames)`: an `Inputs`; a dataset not given has no rows.
 - `ContractTests`: subclass it with `job = module`. Its tests, each running a `check_*` method: `test_meta`,
-  `test_params`, `test_sql` (every SQL file exists and binds only the scope and its needs), `test_manifest`,
-  `test_fixture` (the transform runs on `tests/fixture` and every check passes), `test_idempotency` (publishing the
-  fixture's run twice to Parquet tables and files in a temporary folder leaves them as publishing it once) and
-  `test_imports` (the job cannot reach I/O through its imports).
+  `test_params`, `test_sql` (every SQL file exists and binds only the scope and its needs for SQL Server and Oracle,
+  and every File/Http/sink template names only allowed binds), `test_manifest`, `test_fixture` (the transform and
+  check run on `tests/fixture` under `fi_core.testing.audit_no_io()` and every check passes), `test_idempotency`
+  (publishing the fixture's run twice to Parquet tables and files — comparing `.xlsx` by cell values — leaves them
+  unchanged and confirms the second run's outcome) and `test_imports` (the job cannot reach I/O through its imports).

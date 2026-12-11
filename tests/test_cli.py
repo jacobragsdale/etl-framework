@@ -1,11 +1,12 @@
 import json
+import os
 import tomllib
 from pathlib import Path
 
 import pytest
 from fi_core.manifest import Manifest
 
-from job_framework import docs
+from job_framework import docs, new
 from job_framework.cli import main
 
 EXAMPLE = "job_framework.example.job"
@@ -144,7 +145,12 @@ def test_new_repo_and_job(here: Path) -> None:
     repo = here / "contoso-jobs"
     assert len((repo / "AGENTS.md").read_text(encoding="utf-8").splitlines()) <= 12
     assert "uv run job docs agent-guide" in (repo / "AGENTS.md").read_text(encoding="utf-8")
-    assert len((repo / ".env.example").read_text(encoding="utf-8").splitlines()) == 5
+    env_example = (repo / ".env.example").read_text(encoding="utf-8")
+    assert len(env_example.splitlines()) <= 8
+    assert "FI_ENVIRONMENT=dev" in env_example
+    assert "ficore auth login" in env_example
+    assert (repo / "azure-pipelines.yml").exists()
+    assert "ficore auth check-no-desktop" in (repo / "Dockerfile").read_text(encoding="utf-8")
     assert len((repo / "jobs" / "prices" / "job.py").read_text(encoding="utf-8").splitlines()) <= 45
     environments = tomllib.loads((repo / "environments.toml").read_text(encoding="utf-8"))["environments"]
     assert environments["dev"]["destinations"]["warehouse"]["kind"] == "parquet-table"
@@ -157,3 +163,126 @@ def test_new_repo_and_job(here: Path) -> None:
         assert main(["new", "job", "positions", "--template", "full", "--no-install"]) == 0
     assert (repo / "jobs" / "positions" / "sql" / "trades.sql").exists()
     assert "positions" in tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))["project"]["entry-points"]["job_framework.jobs"]
+
+
+def test_prod_blocks_mock_overrides_and_missing_data_folder_fails_fast(here: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = here / "custom_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("FI_ENVIRONMENT", "prod")
+    monkeypatch.setenv("JOB_FRAMEWORK_SNAPSHOT_ROOT", str(here / "snapshots"))
+    assert main(["run", EXAMPLE, "--fixture"]) == 1
+    assert main(["run", EXAMPLE, "--data", str(data_dir)]) == 1
+    assert main(["run", EXAMPLE, "--patches", str(data_dir)]) == 1
+    monkeypatch.delenv("FI_ENVIRONMENT")
+    assert main(["run", EXAMPLE, "--data", str(here / "missing_folder")]) == 1
+    assert main(["run", EXAMPLE, "--fixture", "--patches", str(here / "missing_patches")]) == 1
+
+
+def test_global_env_file_flag_and_no_os_environ_mutation(here: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    custom_snap = here / "envfile-snaps"
+    env_path = here / "custom.env"
+    env_path.write_text(f"JOB_FRAMEWORK_SNAPSHOT_ROOT={custom_snap}\nCONTOSO_CLI_MARKER=1\n", encoding="utf-8")
+    assert main(["--env-file", str(env_path), "run", EXAMPLE, "--fixture"]) == 0
+    assert "CONTOSO_CLI_MARKER" not in os.environ
+    assert list(custom_snap.rglob("run.json"))
+    # Also accepted after the subcommand
+    assert main(["runs", "--env-file", str(env_path)]) == 0
+    # Missing --env-file fails fast
+    assert main(["--env-file", str(here / "missing.env"), "runs"]) == 1
+    # os.environ wins over --env-file
+    override_snap = here / "env-override-snaps"
+    monkeypatch.setenv("JOB_FRAMEWORK_SNAPSHOT_ROOT", str(override_snap))
+    assert main(["--env-file", str(env_path), "run", EXAMPLE, "--fixture"]) == 0
+    assert list(override_snap.rglob("run.json"))
+
+
+def test_describe_manifest_env_diff_job_runs_last_zero_and_new_dir(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # describe emits valid JSON
+    assert main(["describe", EXAMPLE]) == 0
+    described = json.loads(capsys.readouterr().out)
+    assert described["job"] == EXAMPLE
+    assert "trades" in described["inputs"]
+    assert "positions" in described["outputs"]
+
+    # manifest --environments and --environment flags
+    assert main(["manifest", "--environments", str(here / "environments.toml"), "--environment", "dev", EXAMPLE]) == 0
+    found = Manifest.model_validate_json(capsys.readouterr().out)
+    assert found.jobs[0].name == EXAMPLE
+
+    # diff --job --rtol and diff refusing metadata_only run without frames
+    assert main(["run", EXAMPLE, "--fixture", "--snapshot-mode", "metadata_only"]) == 0
+    meta_out = capsys.readouterr().out
+    assert "frames_saved=false" in meta_out
+    meta_id = meta_out.split()[1].rstrip(":")
+    assert main(["run", EXAMPLE, "--fixture"]) == 0
+    full_id = capsys.readouterr().out.split()[1].rstrip(":")
+    assert main(["diff", meta_id, full_id, "--job", EXAMPLE]) == 1
+    assert main(["diff", full_id, full_id, "--job", EXAMPLE, "--rtol", "0.01"]) == 0
+
+    # runs --last 0 returns empty cleanly; --last -1 is usage error (2)
+    capsys.readouterr()
+    assert main(["runs", "--last", "0"]) == 0
+    assert capsys.readouterr().out == ""
+    assert main(["runs", "--last", "-1"]) == 2
+
+    # new repo --dir --no-sync, upper bound helper, duplicate entry point refused
+    target_parent = here / "scaffolds"
+    target_parent.mkdir()
+    assert main(["new", "repo", "contoso-alt", "prices", "--dir", str(target_parent), "--no-sync", "--framework-path", str(Path(__file__).parents[1])]) == 0
+    repo = target_parent / "contoso-alt"
+    assert (repo / "jobs" / "prices" / "job.py").exists()
+    assert (new._upper_bound("0.4.0"), new._upper_bound("1.2.3")) == ("0.5", "2")  # noqa: SLF001 -- checking version bound formula
+    with pytest.raises(FileExistsError):
+        new.job(repo, "prices", install=False)
+
+
+def test_doctor_catches_broken_contract_and_kind_mismatch_and_bad_log_level(here: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    broken_mod = here / "broken_contoso_job.py"
+    broken_mod.write_text("X = 1\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(here))
+    assert main(["doctor", "broken_contoso_job"]) == 1
+    assert "FAIL  contract:" in capsys.readouterr().out
+
+    # Destination kind mismatch reported by doctor
+    bad_env = '[environments.dev]\nsnapshot_root = "snapshots"\n[environments.dev.destinations.warehouse]\nkind = "file"\nroot = "warehouse"\n'
+    (here / "environments.toml").write_text(bad_env, encoding="utf-8")
+    assert main(["doctor", EXAMPLE]) == 1
+    assert "FAIL  destination" in capsys.readouterr().out
+
+    # Invalid log level fails cleanly inside try: with exit 1
+    monkeypatch.setenv("JOB_FRAMEWORK_LOG_LEVEL", "NOT_A_LEVEL")
+    assert main(["runs"]) == 1
+
+
+def test_resume_cli_supports_again_and_sends_alert_check(here: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    # Write a run with partial status and resume it via CLI with --again; verify _notify runs on resume
+    (here / "environments.toml").write_text(ENVIRONMENTS + '\n[environments.dev.alerting]\nslack_webhook_url = "${CONTOSO_MISSING_SLACK}"\n', encoding="utf-8")
+    monkeypatch.setenv("FI_ENVIRONMENT", "dev")
+    monkeypatch.delenv("CONTOSO_MISSING_SLACK", raising=False)
+    assert main(["run", EXAMPLE, "--fixture", "--label", "run_kind=manual"]) == 0
+    out = capsys.readouterr().out
+    assert "labels: run_kind=manual" in out
+    run_id = out.split()[1].rstrip(":")
+    record_file = here / "snapshots" / EXAMPLE / run_id / "run.json"
+    raw = json.loads(record_file.read_text(encoding="utf-8"))
+    raw["status"] = "partial"
+    raw["publishes"] = {}
+    record_file.write_text(json.dumps(raw), encoding="utf-8")
+    assert main(["resume", run_id, "--job", EXAMPLE, "--again"]) == 0
+    captured = capsys.readouterr()
+    assert "published (exit 0)" in captured.out
+    assert "alerting is configured" in captured.err
+
+
+def test_manifest_cli_works_offline_when_snapshot_root_has_unset_var(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    env_file = here / "prod.toml"
+    env_file.write_text(
+        '[environments.prod]\nsnapshot_root = "abfs://runs@contoso.dfs.core.windows.net/jobs?sig=${ADLS_SAS}"\n'
+        '[environments.prod.sources.source]\nkind = "mssql"\nconnection_string = "${SRC_CONN}"\n'
+        '[environments.prod.destinations.warehouse]\nkind = "mssql"\nconnection_string = "${WH_CONN}"\n',
+        encoding="utf-8",
+    )
+    assert main(["manifest", "--environments", str(env_file), "--environment", "prod", EXAMPLE]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["environment"] == "prod"
+    assert "ADLS_SAS" in payload["jobs"][0]["required_secrets"]

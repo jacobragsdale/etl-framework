@@ -21,31 +21,33 @@ For an agent working in a job repo. It matches the job-framework version install
 | Write a file or POST records | a `jf.FileSink` (`write=jf.Replace()` or `jf.Append()`) or `jf.HttpSink(idempotent=...)` |
 | Change what the job computes | `transform`, and its tests |
 | Add a reason not to write | `check`, returning a list of reasons |
-| Change owner, SLA or schedule | `Meta`, then `uv run job manifest` |
+| Change owner, SLA or schedule | `Meta`, then `FI_ENVIRONMENT=prod uv run job manifest` |
 | Add a job | `uv run job new job NAME` (`--template full` for the multi-table example) |
 
 ## Rules
 
 - `transform` and `check` are pure: pandas in, pandas out. Never open a file, a connection or a URL in `job.py`;
-  the contract test `test_imports` fails if anything it imports can.
+  the contract test `test_imports` and runtime `audit_no_io()` fail if anything it imports or calls does.
 - Every input says what no rows means: `empty="not_ready"`, `"error"` or `"allow"`.
-- Every table output names its write mode. `Upsert()` and `InsertNew()` need a `key`.
-- A query binds only the run's scope, `%(as_of_date)s` (one day), `%(interval_start)s` and `%(interval_end)s`, and
+- Every table output names its write mode. `Upsert()` and `InsertNew()` need a `key`, and string key columns need
+  `MaxLength(n)` with `n <= 4000` (or `jf.Id` / `Literal[...]`).
+- A query binds only the run's scope (`%(as_of_date)s` / `:as_of_date`, `interval_start`, `interval_end`) and
   its dataset's `needs`. Params never change what is read.
 - A `date` column is `datetime64[ms]` in a frame: compare it with `pd.Timestamp(day)`, not a `date`.
 - A `Decimal` column says its `jf.Precision`; a naive `datetime` column its `jf.Zone`.
-- No connection string, host or credential in code: they go in `environments.toml` as `${VAR}`, and `.env` holds the
-  values on a laptop.
+- No connection string, host or credential in code or `.env`: put `${VAR}` in `environments.toml`, keep `.env` to
+  non-secret selectors (`FI_ENVIRONMENT=dev`), and run `ficore auth login` for desktop Key Vault lookup.
 
 ## Commands
 
 ```sh
+uv run job describe JOB                      # JSON description of contract, params, inputs, outputs and meta
 uv run job run JOB --fixture                 # load from tests/fixture, transform, check; writes nothing
 uv run job run JOB --fixture --publish       # and write dev's Parquet tables
 uv run job runs JOB                          # recent runs; latest/prev skip fixture runs and replays
 uv run job show RUN                          # what a run read, wrote and why it stopped
-uv run job replay RUN                        # rerun a run's transform on its saved inputs, and diff
-uv run job doctor JOB                        # can this job run here?
+uv run job replay RUN --atol 0 --rtol 0      # rerun a run's transform on its saved inputs, and diff
+uv run job doctor JOB                        # can this job run here (sources, destination kinds, tables, ledger)?
 uv run pytest && uv run ruff check . && uv run ruff format --check . && uv run ty check
 ```
 

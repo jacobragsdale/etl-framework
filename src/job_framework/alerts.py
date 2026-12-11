@@ -4,22 +4,29 @@ nothing, and a failure to send is logged, never raised: an alert must not fail t
 
 import logging
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Literal, cast
 
 import httpx
+from fi_core.environments import substitute
 from fi_core.errors import ExitCode
+from fi_core.http import open_client
 from fi_core.logs import utc_now
 from fi_core.meta import Meta
 from pydantic import BaseModel, ConfigDict
 
 from job_framework.contract import Job
 from job_framework.manifest import produced, retry_safe
-from job_framework.runs import resumable
+from job_framework.runs import record_summary, recover_cmd
 from job_framework.snapshots import RunRecord
 
 log = logging.getLogger(__name__)
+
+SLACK_HEADER_LIMIT = 150
+SLACK_SECTION_LIMIT = 3000
+"""Slack Block Kit rejects section text longer than 3,000 characters."""
 
 type Severity = Literal["critical", "error", "warning", "info"]
 type Event = Literal["failure", "not_ready", "check_failed", "success"]
@@ -48,7 +55,7 @@ class Alert(BaseModel):
 
 
 def alert(job: Job, record: RunRecord) -> Alert:
-    code = ExitCode(record.exit_code) if record.exit_code is not None else ExitCode.OK
+    code = ExitCode(record.exit_code) if record.exit_code is not None else ExitCode.OK if record.status in {"checked", "published"} else ExitCode.ERROR
     event: Event
     severity: Severity
     match code:
@@ -57,16 +64,33 @@ def alert(job: Job, record: RunRecord) -> Alert:
         case ExitCode.NOT_READY:
             event, severity = "not_ready", "warning"
         case ExitCode.INVALID_DATA if record.reasons:
-            event, severity = "check_failed", "error"
+            event, severity = "check_failed", "critical" if job.meta.tier == "critical" else "error"
         case _:
             event, severity = "failure", "critical" if job.meta.tier == "critical" else "error"
-    recover = f"job resume {record.run_id}" if resumable(record) else None  # as the termination status says
-    summary = record.error or ("; ".join(record.reasons[:3]) if record.reasons else f"{job.name} {record.status}")
+    parsed = record.parsed_interval()
+    partition = parsed.partition if parsed is not None else None
     return Alert(
-        job=job.name, run_id=record.run_id, severity=severity, event=event, exit_code=code, summary=summary, retry_safe=retry_safe(job),
-        at=record.finished_at or utc_now(), meta=job.meta, blast_radius=job.meta.blast_radius or tuple(asset.name for asset in produced(job)),
-        partition=record.interval, recover_cmd=recover, reasons=tuple(record.reasons), error=record.error, environment=record.environment, category=record.failure_kind,
-    )  # fmt: skip
+        job=job.name,
+        run_id=record.run_id,
+        severity=severity,
+        event=event,
+        exit_code=code,
+        summary=record_summary(record),
+        retry_safe=retry_safe(job),
+        at=record.finished_at or utc_now(),
+        meta=job.meta,
+        blast_radius=job.meta.blast_radius or tuple(asset.name for asset in produced(job)),
+        partition=partition,
+        recover_cmd=recover_cmd(record),
+        reasons=tuple(record.reasons),
+        error=record.error,
+        environment=record.environment,
+        category=record.failure_kind,
+    )
+
+
+def _truncate(text: str, limit: int = SLACK_SECTION_LIMIT) -> str:
+    return text if len(text) <= limit else f"{text[: limit - 3]}..."
 
 
 def slack_payload(alert: Alert) -> dict[str, object]:
@@ -99,10 +123,10 @@ def slack_payload(alert: Alert) -> dict[str, object]:
     if alert.recover_cmd is not None:
         sections.append(f"*Recovery:*\n`{alert.recover_cmd}`")
     blocks = [
-        {"type": "header", "text": {"type": "plain_text", "text": header[:150]}},
-        {"type": "section", "text": {"type": "mrkdwn", "text": alert.summary}},
+        {"type": "header", "text": {"type": "plain_text", "text": header[:SLACK_HEADER_LIMIT]}},
+        {"type": "section", "text": {"type": "mrkdwn", "text": _truncate(alert.summary)}},
         {"type": "section", "fields": [{"type": "mrkdwn", "text": field} for field in fields]},
-        *({"type": "section", "text": {"type": "mrkdwn", "text": text}} for text in sections),
+        *({"type": "section", "text": {"type": "mrkdwn", "text": _truncate(text)}} for text in sections),
     ]
     return {"text": f"{header}: {alert.summary}", "blocks": blocks, "metadata": {"event_type": "fi_job_alert", "event_payload": alert.model_dump(mode="json")}}
 
@@ -114,12 +138,16 @@ class SlackNotifier:
     timeout_s: float = 10.0
 
     @classmethod
-    def configured(cls, alerting: Mapping[str, object]) -> SlackNotifier | None:
-        """From the environment's `alerting` section: `slack_webhook_url`, and optionally `events`."""
-        url = alerting.get("slack_webhook_url")
+    def configured(cls, alerting: Mapping[str, object], *, where: str = "alerting", environ: Mapping[str, str] | None = None) -> SlackNotifier | None:
+        """From the environment's `alerting` section: `slack_webhook_url` (with `${VAR}` substituted), and optionally `events`."""
+        raw_url = alerting.get("slack_webhook_url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return None
+        resolved = cast("dict[str, object]", substitute(dict(alerting), where=where, environ=environ))
+        url = resolved.get("slack_webhook_url")
         if not isinstance(url, str) or not url.strip():
             return None
-        events = alerting.get("events")
+        events = resolved.get("events")
         chosen = frozenset(str(event) for event in events) if isinstance(events, list) else cls.events
         return cls(url, chosen)
 
@@ -127,10 +155,12 @@ class SlackNotifier:
         if payload.event not in self.events:
             return False
         try:
-            client = post or httpx.Client(timeout=self.timeout_s)
-            with client:
+            with nullcontext(post) if post is not None else open_client("", timeout_s=self.timeout_s, redact_url_path=True) as client:
                 client.post(self.webhook_url, json=slack_payload(payload)).raise_for_status()
-        except httpx.HTTPError:
-            log.exception("could not send the alert to Slack")
+        except httpx.HTTPStatusError as error:
+            log.warning("could not send the alert to Slack (HTTP %s)", error.response.status_code)
+            return False
+        except httpx.HTTPError as error:
+            log.warning("could not send the alert to Slack (%s)", type(error).__name__)
             return False
         return True

@@ -1,13 +1,15 @@
-"""A run, and what is done with one afterwards: `run`, `replay`, `resume`, `regress` and `compare`, which the command
-line and `job_framework.api` share. Every run takes the same steps, each of which can stop it with its exit code:
+"""A run, and what is done with one afterwards: `run`, `replay`, `resume`, `regress` and `compare_writes`, which the
+command line and `job_framework.api` share. Every run takes the same steps, each of which can stop it with its exit
+code:
 
 1. Read the params, strictly, and check the scope every query and path names (exit 1).
-2. Describe each destination table and check it against its row: a table that drifted fails the run before anything
-   loads (exit 5; exit 1 for a destination the environment does not define).
+2. Check each destination's configuration and kind, and describe each destination table and ledger against its row: a
+   table that drifted fails the run before anything loads (exit 5; exit 1 for a destination the environment does not
+   define or defines with the wrong kind).
 3. Load the inputs: each SQL source in one read-only transaction, so every query of it sees one moment; a fixture,
    data folder or saved run answers what it holds first (exit 3 not ready, 4 unavailable, 5 invalid).
 4. Run the transform, conform each output to its row, check the writes, and run the job's `check` on the conformed
-   outputs (exit 5; exit 1 for a transform that raised).
+   outputs (exit 5; exit 1 for a transform or check that raised unexpectedly).
 5. Save the snapshot.
 6. Publish, if asked and nothing gave a reason not to (exit 6 when some destinations committed and one failed).
 
@@ -21,7 +23,10 @@ gone and the destinations are checked."""
 
 import json
 import logging
+import math
 import os
+import string
+import time
 import traceback
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -29,36 +34,44 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 from fi_core import environments
-from fi_core.data import Dataset, Http, conform, frame
+from fi_core.data import Dataset, Http, Provider, ScopeBind, Writer, frame, sql_binds
+from fi_core.data.graph import Compute
 from fi_core.data.layers import FolderLayer, Layer, Patches, SnapshotLayer, answering
-from fi_core.data.loader import Loader, load_all
+from fi_core.data.loader import Loader, Policy, load_all
 from fi_core.data.shadow import ShadowReport
-from fi_core.diff import FrameDiff, diff_frames
+from fi_core.data.source import Transient
+from fi_core.diff import DIFF_COLUMNS, FrameDiff, diff_frames
 from fi_core.environments import FILE
-from fi_core.errors import ExitCode, InvalidData, NotReady, RunError
+from fi_core.errors import ExitCode, RunError, Unavailable
 from fi_core.files import FileSource
 from fi_core.logs import bind, failure, timed, utc_now
+from fi_core.manifest import repo_root
+from fi_core.params import apply_overrides
 from fi_core.status import SideEffects, Tracker
 from fi_core.storage import Root, held
 from pydantic import ValidationError
 
 from job_framework import changes, publish, snapshots
-from job_framework.changes import Planned, Writes
-from job_framework.contract import Job, JobError, repo_root
+from job_framework.changes import Planned, Removal, Writes
+from job_framework.contract import Job, JobError
 from job_framework.inputs import Inputs
-from job_framework.interval import AS_OF_DATE, Interval
-from job_framework.outputs import FileSink, HttpSink, Output, TableOutput
+from job_framework.interval import AS_OF_DATE, SCOPE_BINDS, Interval
+from job_framework.outputs import FileSink, HttpSink, Output, OutputKind, TableOutput
 from job_framework.params import Params
-from job_framework.runtime import ledger_name
+from job_framework.runtime import ledger_name, resolve_environ
 from job_framework.snapshots import PublishRecord, RunRecord, Snapshot, SnapshotMode, Status
 from job_framework.version import FRAMEWORK, VERSION
 
 log = logging.getLogger(__name__)
 PUBLISH_LOCK = "publish.lock"
 """In a run's folder while a process publishes it."""
+
+_TABLE_DEST_KINDS = frozenset({"mssql", "mssql-table", "oracle", "parquet-table"})
+_EXPECTED_KINDS: dict[OutputKind, frozenset[str]] = {"table": _TABLE_DEST_KINDS, "file": frozenset({"file"}), "http": frozenset({"http"})}
 
 
 @dataclass(frozen=True)
@@ -67,8 +80,8 @@ class Request:
     params: str | None = None
     """The params as JSON text; None: the job's defaults."""
     params_source: str | None = None
-    overrides: Mapping[str, str] = field(default_factory=dict)
-    """`--param key=value`, each value read as JSON where it parses, else as text."""
+    overrides: Mapping[str, object] = field(default_factory=dict)
+    """`--param key=value` (strings from CLI, or typed Python values from `api.py`)."""
     layers: tuple[Path, ...] = ()
     """Folders that answer the datasets they hold, as a fixture: the first that holds one wins."""
     patches: tuple[Path, ...] = ()
@@ -80,6 +93,7 @@ class Request:
     again: bool = False
     snapshot_mode: SnapshotMode = "full"
     git_sha: str | None = None
+    image: str | None = None
     status_path: Path | None = None
 
 
@@ -91,15 +105,19 @@ class Runtime:
     snapshot_root: Root | None
     environ: Mapping[str, str] | None = None
     clock: Callable[[], datetime] = utc_now
+    load_deadline_s: float | None = None
     open_loader: Callable[[], AbstractContextManager[Loader]] | None = None
     """For a test: the loader to load through, instead of the environment's sources."""
     open_destination: publish.Opener | None = None
     """For a test: the destinations to publish to, instead of the environment's."""
 
+    def effective_environ(self) -> Mapping[str, str] | None:
+        return resolve_environ(self.environment, self.environ)
+
     def loader(self) -> AbstractContextManager[Loader]:
         if self.open_loader is not None:
             return self.open_loader()
-        return environments.open_loader(self.environment, environ=self.environ)
+        return environments.open_loader(self.environment, environ=self.effective_environ(), deadline_s=self.load_deadline_s)
 
     def destination(self, name: str) -> AbstractContextManager[object]:
         if self.open_destination is not None:
@@ -107,7 +125,7 @@ class Runtime:
         if self.environment is None:
             msg = f"destination {name!r} needs an environment: set FI_ENVIRONMENT, and define it in the environments file"
             raise RunError(msg)
-        return environments.open_destination(self.environment, name, environ=self.environ)
+        return environments.open_destination(self.environment, name, environ=self.effective_environ())
 
     def unopenable(self, destination: str) -> list[str]:
         """Every reason `destination` cannot open here, found without opening it."""
@@ -115,7 +133,7 @@ class Runtime:
             return []
         if self.environment is None:
             return [f"destination {destination!r} needs an environment: set FI_ENVIRONMENT, and define it in the environments file"]
-        return environments.preflight(self.environment, destinations=[destination], environ=self.environ)
+        return environments.preflight(self.environment, destinations=[destination], environ=self.effective_environ())
 
 
 @dataclass(frozen=True)
@@ -143,7 +161,7 @@ class _Stop(Exception):  # noqa: N818 -- not an error: a step that ends the run 
         self.record = record
 
 
-def read_params(job: Job, text: str | None, overrides: Mapping[str, str]) -> tuple[Params | None, str | None]:
+def read_params(job: Job, text: str | None, overrides: Mapping[str, object]) -> tuple[Params | None, str | None]:
     """The params, validated strictly, and their JSON, which the snapshot keeps; None for a job without params."""
     if job.params is None:
         if overrides or text is not None:
@@ -155,11 +173,8 @@ def read_params(job: Job, text: str | None, overrides: Mapping[str, str]) -> tup
         base = dict(json.loads(job.params.model_validate_json(text).model_dump_json()))
     elif (default := job.default_params()) is not None:
         base = dict(json.loads(default.model_dump_json()))
-    for key, value in overrides.items():
-        try:
-            base[key] = json.loads(value)
-        except json.JSONDecodeError:
-            base[key] = value
+    if overrides:
+        base = apply_overrides(job.params, base, overrides, name=job.name)
     params = job.params.model_validate_json(json.dumps(base))
     return params, params.model_dump_json(indent=2)
 
@@ -172,12 +187,27 @@ def run(job: Job, request: Request, runtime: Runtime) -> Result:
     tracker = Tracker(FRAMEWORK, job.name, partition=request.interval.partition if request.interval else None, run_id=run_id, path=request.status_path)
     tracker.start()
     base = RunRecord(
-        run_id=run_id, job=job.name, module=job.module, version=VERSION, git_sha=request.git_sha, started_at=runtime.clock(),
-        environment=runtime.environment.name if runtime.environment is not None else None, interval=str(request.interval) if request.interval else None,
-        params_source=request.params_source, labels=dict(request.labels), layers=[*map(str, request.layers), *([f"run:{request.from_run.run_id}"] if request.from_run else [])],
-        patches=[str(path) for path in request.patches], replay_of=request.replay_of, from_run=request.from_run.run_id if request.from_run else None,
-        status="failed", owner=job.meta.owner.team, tier=job.meta.tier,
-    )  # fmt: skip
+        run_id=run_id,
+        job=job.name,
+        module=job.module,
+        version=VERSION,
+        git_sha=request.git_sha,
+        image=request.image,
+        started_at=runtime.clock(),
+        environment=runtime.environment.name if runtime.environment is not None else None,
+        interval=str(request.interval) if request.interval else None,
+        params_source=request.params_source,
+        labels=dict(request.labels),
+        layers=[*map(str, request.layers), *([f"run:{request.from_run.run_id}"] if request.from_run else [])],
+        patches=[str(path) for path in request.patches],
+        replay_of=request.replay_of,
+        from_run=request.from_run.run_id if request.from_run else None,
+        again=request.again,
+        snapshot_mode=request.snapshot_mode,
+        status="failed",
+        owner=job.meta.owner.team,
+        tier=job.meta.tier,
+    )
     log.info("started", extra={"interval": base.interval, "environment": base.environment, "version": VERSION, "publish": request.publish})
     try:
         result = _run(job, request, runtime, base, tracker)
@@ -205,7 +235,7 @@ def _run(job: Job, request: Request, runtime: Runtime, base: RunRecord, tracker:
 
     try:
         params, params_text = read_params(job, request.params, request.overrides)
-    except (ValidationError, ValueError, JobError) as error:
+    except (ValidationError, ValueError, LookupError, JobError) as error:
         raise stop(ExitCode.ERROR, error=f"params: {error}") from error
     base = base.model_copy(update={"params_sha256": snapshots.params_digest(params_text) if params_text is not None else None})
     datasets = job.inputs.declared()
@@ -228,23 +258,36 @@ def _run(job: Job, request: Request, runtime: Runtime, base: RunRecord, tracker:
         raise stop(ExitCode.of(error), error=_headline(error)) from error
     tracker.loaded()
     base = base.model_copy(update={"inputs": dict(loaded.reads)})
-    inputs = job.inputs(loaded.frames, interval=request.interval)
-    planned, reasons, code = _transform(job, inputs, params, request.interval)
+    # Shallow copies keep in-place column assignments inside transform/check isolated from loaded.frames.
+    inputs = job.inputs({name: data.copy(deep=False) for name, data in loaded.frames.items()}, interval=request.interval)
+    planned, reasons, error_text, code = _transform(job, inputs, params, request.interval)
     record = base.model_copy(update={"outputs": {name: _output_record(entry) for name, entry in planned.items()}})
-    arrow_inputs = _arrow_inputs(datasets, loaded.frames)
-    if reasons or not request.publish:
-        done = record.model_copy(update={"status": "failed" if reasons else "checked", "reasons": reasons, "exit_code": code, "failure_kind": _kind(code), "finished_at": runtime.clock()})
-        return _finish(done, runtime, params_text, arrow_inputs, planned, request.snapshot_mode, frames=loaded.frames, shadow=loaded.shadow)
+    arrow_inputs = dict(loaded.tables)
+    input_keys = {name: dataset.key for name, dataset in datasets.items()}
+    output_keys = {name: output.key for name, output in outputs.items()}
+    failed_transform = bool(reasons or error_text is not None)
+    if failed_transform or not request.publish:
+        done = record.model_copy(
+            update={"status": "failed" if failed_transform else "checked", "reasons": reasons, "error": error_text, "exit_code": code, "failure_kind": _kind(code), "finished_at": runtime.clock()}
+        )
+        return _finish(done, runtime, params_text, arrow_inputs, planned, request.snapshot_mode, frames=loaded.frames, shadow=loaded.shadow, input_keys=input_keys, output_keys=output_keys)
     publishing = record.model_copy(update={"status": "publishing", "exit_code": ExitCode.PARTIAL_PUBLISH, "failure_kind": "publishing"})
-    saved = _finish(publishing, runtime, params_text, arrow_inputs, planned, "full", frames=loaded.frames, shadow=loaded.shadow)
-    snapshot = saved.snapshot
-    if snapshot is None:
+    saved = _finish(publishing, runtime, params_text, arrow_inputs, planned, "full", frames=loaded.frames, shadow=loaded.shadow, input_keys=input_keys, output_keys=output_keys)
+    if saved.snapshot is None:
         raise stop(ExitCode.ERROR, error="a run that publishes saves its snapshot first: set JOB_FRAMEWORK_SNAPSHOT_ROOT, or snapshot_root in the environment")
-    tracker.recover_cmd = f"job resume {record.run_id}"  # from here a process that dies leaves a publish to finish
+    return _publish_saved(job, saved, request, runtime, tracker)
+
+
+def _publish_saved(job: Job, saved: Result, request: Request, runtime: Runtime, tracker: Tracker) -> Result:
+    snapshot = saved.snapshot
+    if snapshot is None:  # pragma: no cover -- checked by caller
+        return saved
+    tracker.recover_cmd = f"job resume {saved.record.run_id}"  # from here a process that dies leaves a publish to finish
     tracker.publishing()
+    in_memory_writes = {name: entry.writes for name, entry in saved.planned.items() if entry.writes is not None}
     try:
         with held(snapshot.root / PUBLISH_LOCK):
-            final = _publish(job, saved.record, snapshot, runtime, again=request.again, existing={})
+            final = _publish(job, saved.record, snapshot, runtime, again=request.again, existing={}, writes=in_memory_writes)
         if not keeps_frames(request.snapshot_mode, final):
             snapshot.drop_frames()  # kept while publishing, which a resume needs; published, the mode applies
             final = final.model_copy(update={"frames_saved": False})
@@ -256,15 +299,18 @@ def _run(job: Job, request: Request, runtime: Runtime, base: RunRecord, tracker:
     return replace(saved, record=final)
 
 
-def _publish(job: Job, record: RunRecord, snapshot: Snapshot, runtime: Runtime, *, again: bool, existing: Mapping[str, PublishRecord]) -> RunRecord:  # noqa: PLR0913 -- the run, and where it left off
-    """Publish a run's writes from its snapshot, from where `existing` left off, saving its record before and after
-    each publish, and return its final record. The caller holds the run's `publish.lock`."""
+def _publish(  # noqa: PLR0913 -- the run, where it left off, and optional in-memory writes
+    job: Job, record: RunRecord, snapshot: Snapshot, runtime: Runtime, *, again: bool, existing: Mapping[str, PublishRecord], writes: Mapping[str, Writes] | None = None
+) -> RunRecord:
+    """Publish a run's writes, from where `existing` left off, saving its record before and after each publish, and
+    return its final record. The caller holds the run's `publish.lock`."""
     outputs = job.outputs.declared()
 
     def save(publishes: Mapping[str, PublishRecord]) -> None:
         snapshot.save_record(record.model_copy(update={"publishes": dict(publishes)}))
 
-    publishes = publish.publish(_publication(job, record, runtime, again=again), outputs, snapshot.writes(), runtime.destination, save=save, existing=existing)
+    resolved = writes if writes is not None else snapshot.writes()
+    publishes = publish.publish(_publication(job, record, runtime, again=again), outputs, resolved, runtime.destination, save=save, existing=existing)
     final = _published(record, publishes, outputs, runtime.clock())
     snapshot.save_record(final)
     return final
@@ -292,6 +338,28 @@ def _published(record: RunRecord, publishes: Mapping[str, PublishRecord], output
     return record.model_copy(update={"status": status, "publishes": dict(publishes), "exit_code": code, "failure_kind": _kind(code), "error": error, "finished_at": at})
 
 
+def _enter_read_only(stack: ExitStack, loader: Loader, source: str) -> Loader:
+    """Open `loader.read_only(source)` with retry on `Transient`, matching `loader.policies[source]`."""
+    policy = loader.policies.get(source, Policy())
+    deadline = time.monotonic() + loader.deadline_s if loader.deadline_s is not None and loader.end is None else loader.end
+    attempt = 0
+    while True:
+        try:
+            return stack.enter_context(loader.read_only(source))
+        except Transient as error:
+            if attempt >= policy.retries:
+                msg = f"{source} failed {attempt + 1} times opening a read-only transaction, its retries spent: {error}"
+                raise Unavailable(msg) from error
+            pause = max(loader.wait(attempt), error.retry_after_s or 0.0)
+            if deadline is not None and time.monotonic() + pause > deadline:
+                msg = f"the load would pass its deadline before retrying {source}'s read-only transaction"
+                raise Unavailable(msg) from error
+            if pause:
+                loader.sleep(pause)
+            attempt += 1
+            log.warning("%s failed transiently opening a read-only transaction; retrying", source, extra={"source": source, "attempt": attempt, "wait_s": pause, "error": str(error)})
+
+
 @contextmanager
 def _one_moment(loader: Loader, datasets: Mapping[str, Dataset], layers: Sequence[Layer]) -> Generator[Loader]:
     """A loader whose every source the run reads is in one read-only transaction, so each database's queries see one
@@ -301,38 +369,102 @@ def _one_moment(loader: Loader, datasets: Mapping[str, Dataset], layers: Sequenc
     with ExitStack() as stack:
         for source in sources:
             if source != environments.FILE:
-                loader = stack.enter_context(loader.read_only(source))
+                loader = _enter_read_only(stack, loader, source)
         yield loader
 
 
+def _template_fields(value: object) -> set[str]:
+    if isinstance(value, str):
+        try:
+            return {name.split(".", 1)[0].split("[", 1)[0] for _, name, _, _ in string.Formatter().parse(value) if name is not None and name}
+        except ValueError:
+            return set()
+    if isinstance(value, Mapping):
+        found: set[str] = set()
+        for item in value.values():
+            found.update(_template_fields(item))
+        return found
+    if isinstance(value, list | tuple):
+        found = set()
+        for item in value:
+            found.update(_template_fields(item))
+        return found
+    return set()
+
+
+def _provider_scope_binds(provider: Provider, directory: Path) -> set[str]:
+    query = provider.query
+    if isinstance(query, Path):
+        return sql_binds(query.read_text(encoding="utf-8")) if query.exists() else set()
+    if isinstance(query, Http):
+        return _template_fields(query.path) | _template_fields(query.params) | _template_fields(query.body)
+    if isinstance(query, str):
+        cleaned = query.strip()
+        if cleaned.lower().endswith(".sql"):
+            path = Path(cleaned)
+            resolved = path if path.is_absolute() else directory / path
+            return sql_binds(resolved.read_text(encoding="utf-8")) if resolved.exists() else set()
+        return sql_binds(query) | _template_fields(query)
+    return set()
+
+
 def scope_problems(job: Job, interval: Interval | None) -> list[str]:
-    """Each query, path and URL that names `as_of_date` when the run has no single day to give it."""
+    """Each input or output that names scope binds (`as_of_date`, `interval_start`, `interval_end`) not given by `interval`."""
     if interval is not None and interval.as_of_date is not None:
         return []
-    texts: list[tuple[str, str]] = []
+    available = set(interval.binds()) if interval is not None else set()
+    missing_scope = set(SCOPE_BINDS) - available
+    problems: list[str] = []
     for name, dataset in job.inputs.declared().items():
+        used: set[str] = set()
         for provider in dataset.all_providers().values():
-            query = provider.query
-            if isinstance(query, Path) and query.exists():
-                texts.append((name, query.read_text(encoding="utf-8")))
-            elif isinstance(query, str):
-                texts.append((name, query))
-            elif isinstance(query, Http):
-                texts.append((name, " ".join([query.path, *map(str, query.params.values()), str(query.body)])))
-    texts += [(name, output.target) for name, output in job.outputs.declared().items() if isinstance(output, FileSink | HttpSink)]
-    marks = (f":{AS_OF_DATE}", f"%({AS_OF_DATE})s", f"{{{AS_OF_DATE}")
-    span = f"the interval {interval}" if interval is not None else "no interval"
-    return [f"{name} names {AS_OF_DATE}, and this run has {span}: run it for one day, with --as-of DATE" for name, text in texts if any(mark in text for mark in marks)]
+            used.update(_provider_scope_binds(provider, job.directory))
+        for fill in dataset.fills.values():
+            if isinstance(fill, Compute):
+                used.update(item.name for item in fill.inputs if isinstance(item, ScopeBind))
+        if missing := sorted(used & missing_scope):
+            problems.append(_scope_reason(name, missing, interval))
+    for name, output in job.outputs.declared().items():
+        if isinstance(output, FileSink | HttpSink) and (missing := sorted(_template_fields(output.target) & missing_scope)):
+            problems.append(_scope_reason(name, missing, interval))
+    return problems
+
+
+def _scope_reason(name: str, missing: Sequence[str], interval: Interval | None) -> str:
+    if list(missing) == [AS_OF_DATE]:
+        span = f"the interval {interval}" if interval is not None else "no interval"
+        return f"{name} names {AS_OF_DATE}, and this run has {span}: run it for one day, with --as-of DATE"
+    return f"{name} names {', '.join(missing)}, and this run has no interval: give --as-of DATE or --interval START..END"
+
+
+def _kind_mismatches(outputs: Mapping[str, Output], environment: environments.Environment | None) -> list[str]:
+    if environment is None:
+        return []
+    reasons: list[str] = []
+    for name, output in outputs.items():
+        definition = environment.destinations.get(output.destination) or environment.sources.get(output.destination)
+        if definition is None:
+            continue
+        kind = definition.get("kind")
+        if not isinstance(kind, str) or kind == "noop" or ":" in kind:
+            continue
+        expected = _EXPECTED_KINDS[output.kind]
+        if kind not in expected:
+            allowed = ", ".join(sorted(expected))
+            reasons.append(f"config: {name} ({type(output).__name__}) writes to destination {output.destination!r} of kind {kind!r}, expected {allowed}")
+    return reasons
 
 
 def check_destinations(outputs: Mapping[str, Output], runtime: Runtime, *, publishing: bool) -> list[str]:
     """Every reason the destinations cannot take their rows, before anything loads: first every reason one cannot open
-    here, found without opening any (`config:` reasons), then each table against its row. A run that does not publish
-    checks the tables it can open and skips the rest."""
+    here, found without opening any (`config:` reasons), then kind mismatches, then each table and ledger against its
+    row. A run that does not publish checks the tables it can open and skips the rest."""
     destinations = list(dict.fromkeys(output.destination for output in outputs.values()))
     unopenable = {destination: runtime.unopenable(destination) for destination in destinations}
     if publishing and (found := [f"config: {reason}" for reasons in unopenable.values() for reason in reasons]):
         return found
+    if mismatches := _kind_mismatches(outputs, runtime.environment):
+        return mismatches
     reasons: list[str] = []
     tables = {name: output for name, output in outputs.items() if isinstance(output, TableOutput)}
     for destination in destinations:
@@ -352,73 +484,94 @@ def check_destinations(outputs: Mapping[str, Output], runtime: Runtime, *, publi
 
 
 def _check_tables(runtime: Runtime, destination: str, tables: Mapping[str, TableOutput]) -> list[str]:
+    from fi_core.files import ParquetDestination, ParquetWriter  # noqa: PLC0415 -- one destination kind among several
+
     reasons: list[str] = []
     with runtime.destination(destination) as opened:
-        if isinstance(opened, environments.NoopDestination) or not hasattr(opened, "writing"):
+        if isinstance(opened, environments.NoopDestination):
             return []
+        if not hasattr(opened, "writing"):
+            return [f"config: destination {destination} is a {type(opened).__name__}, which holds no tables: a Table writes to mssql, oracle or parquet-table"]
+        ledger_table = ledger_name(runtime.environment, destination, publish.ledger.LEDGER) if runtime.environment is not None else publish.ledger.LEDGER
+        if isinstance(opened, ParquetDestination):
+            if not opened.folder.exists():
+                return []
+            # Read-only describe without taking write locks or creating .locks/ during a dry run.
+            return _describe_writer(ParquetWriter(opened.folder), destination, ledger_table, tables, missing_ok=True)
         with opened.writing() as writer:  # ty: ignore[not-callable] -- it has `writing`, so it is a Destination
-            for name, output in tables.items():
-                try:
-                    publish.check_destination(output, writer.table(output.table, output.row, output.key), None, missing_ok=_is_parquet(opened))
-                except publish.PublishRefusedError as error:
-                    reasons.append(f"{name}: {error}")
+            reasons = _describe_writer(writer, destination, ledger_table, tables, missing_ok=False)
     return reasons
 
 
-def _is_parquet(opened: object) -> bool:
-    from fi_core.files import ParquetDestination  # noqa: PLC0415 -- one destination kind among several
+def _describe_writer(writer: Writer, destination: str, ledger_table: str, tables: Mapping[str, TableOutput], *, missing_ok: bool) -> list[str]:
+    reasons: list[str] = []
+    try:
+        publish.check_ledger(writer.table(ledger_table, publish.ledger.LedgerRow, publish.ledger.KEY), destination, ledger_table, missing_ok=missing_ok)
+    except publish.PublishRefusedError as error:
+        reasons.append(f"ledger: {error}")
+    for name, output in tables.items():
+        try:
+            publish.check_destination(output, writer.table(output.table, output.row, output.key), None, missing_ok=missing_ok)
+        except publish.PublishRefusedError as error:
+            reasons.append(f"{name}: {error}")
+    return reasons
 
-    return isinstance(opened, ParquetDestination)
 
-
-def _transform(job: Job, inputs: Inputs, params: Params | None, interval: Interval | None) -> tuple[dict[str, Planned], list[str], int]:
-    """Each output's writes, every reason not to make them, and the exit code those reasons mean."""
+def _transform(job: Job, inputs: Inputs, params: Params | None, interval: Interval | None) -> tuple[dict[str, Planned], list[str], str | None, int]:
+    """Each output's writes, every reason not to make them, any unexpected crash error, and the exit code."""
     try:
         with timed(log, "transformed"):
             outputs = job.run_transform(inputs, params)
-    except NotReady as error:
-        return {}, [f"not ready: {error}"], ExitCode.NOT_READY
-    except InvalidData as error:
-        return {}, [f"invalid data: {error}"], ExitCode.INVALID_DATA
+    except RunError as error:
+        code = ExitCode.of(error)
+        if code == ExitCode.ERROR:
+            log.exception("the transform raised")
+            return {}, [], f"the transform raised {_headline(error)}{_at(error, job.directory)}", code
+        label = code.outcome.replace("_", " ")
+        return {}, [f"{label}: {error}"], None, code
     except Exception as error:
         log.exception("the transform raised")
-        return {}, [f"the transform raised {_headline(error)}{_at(error, job.directory)}"], ExitCode.ERROR
+        return {}, [], f"the transform raised {_headline(error)}{_at(error, job.directory)}", ExitCode.ERROR
     planned = changes.plan(outputs, interval)
     reasons = [reason for entry in planned.values() for reason in entry.reasons]
-    code = ExitCode.INVALID_DATA if reasons else ExitCode.OK
+    error_text: str | None = None
+    code: int = ExitCode.INVALID_DATA if reasons else ExitCode.OK
+    if job.check is not None:
+        reasons, error_text, code = _run_check(job, inputs, params, planned, reasons=reasons, code=code)
+    for reason in reasons:
+        log.warning("not writing: %s", reason)
+    return planned, reasons, error_text, code
+
+
+def _run_check(  # noqa: PLR0913 -- job, inputs, params, planned writes, and prior check state
+    job: Job, inputs: Inputs, params: Params | None, planned: Mapping[str, Planned], *, reasons: list[str], code: int
+) -> tuple[list[str], str | None, int]:
     conformed = changes.conformed_outputs(job.outputs, planned)
     if conformed is None:
         log.warning("not running the job's check: an output does not conform to its row")
-    else:
-        try:
-            found = job.run_check(inputs, conformed, params)
-            reasons += [f"check: {reason}" for reason in found]
-            code = ExitCode.INVALID_DATA if reasons else code
-        except NotReady as error:
-            reasons.append(f"check: not ready: {error}")
-            code = ExitCode.NOT_READY
-        except InvalidData as error:
-            reasons.append(f"check: {error}")
-            code = ExitCode.INVALID_DATA
-        except Exception as error:
+        return reasons, None, code
+    try:
+        found = job.run_check(inputs, conformed, params)
+    except RunError as error:
+        check_code = ExitCode.of(error)
+        if check_code == ExitCode.ERROR:
             log.exception("the job's check raised")
-            reasons.append(f"the job's check raised {_headline(error)}{_at(error, job.directory)}")
-            code = ExitCode.ERROR
-    for reason in reasons:
-        log.warning("not writing: %s", reason)
-    return planned, reasons, code
-
-
-def _arrow_inputs(datasets: Mapping[str, Dataset], frames: Mapping[str, pd.DataFrame]) -> dict[str, pa.Table]:
-    return {name: conform(frames[name], datasets[name].row, name=name, naive="reject")[0] for name in datasets if name in frames}
+            return reasons, f"the job's check raised {_headline(error)}{_at(error, job.directory)}", ExitCode.ERROR
+        label = check_code.outcome.replace("_", " ")
+        reasons = [*reasons, f"check: {error}" if check_code == ExitCode.INVALID_DATA else f"check: {label}: {error}"]
+        return reasons, None, check_code if code == ExitCode.OK else code
+    except Exception as error:
+        log.exception("the job's check raised")
+        return reasons, f"the job's check raised {_headline(error)}{_at(error, job.directory)}", ExitCode.ERROR
+    else:
+        reasons = [*reasons, *(f"check: {reason}" for reason in found)]
+        return reasons, None, ExitCode.INVALID_DATA if reasons else code
 
 
 def _output_record(entry: Planned) -> snapshots.OutputRecord:
     output = entry.output
-    kind: snapshots.Kind = "file" if isinstance(output, FileSink) else "http" if isinstance(output, HttpSink) else "table"
-    write = type(output.write).__name__ if isinstance(output, TableOutput | FileSink) else ("idempotent" if isinstance(output, HttpSink) and output.idempotent else "not idempotent")
     rerun_safe = entry.writes.rerun_safe if entry.writes is not None and not isinstance(output, HttpSink) else output.rerun_safe
-    return snapshots.output_record(kind, output.destination, output.target, write, entry.writes, rerun_safe=rerun_safe)
+    return snapshots.output_record(output.kind, output.destination, output.target, output.write_label, entry.writes, rerun_safe=rerun_safe)
 
 
 def keeps_frames(mode: SnapshotMode, record: RunRecord) -> bool:
@@ -445,23 +598,34 @@ def _finish(  # noqa: PLR0913, PLR0917 -- the record, and what its snapshot keep
     *,
     frames: Mapping[str, pd.DataFrame] | None = None,
     shadow: Mapping[str, ShadowReport] | None = None,
+    input_keys: Mapping[str, Sequence[str]] | None = None,
+    output_keys: Mapping[str, Sequence[str]] | None = None,
 ) -> Result:
     keep = keeps_frames(mode, record)
     record = record.model_copy(update={"frames_saved": keep and bool(inputs or planned)})
     writes = {name: entry.writes for name, entry in planned.items() if entry.writes is not None}
     snapshot = None
     if runtime.snapshot_root is not None:
-        snapshot = snapshots.write(runtime.snapshot_root, record, params_text, inputs if keep else {}, writes if keep else {}, shadow=shadow)
+        snapshot = snapshots.write(runtime.snapshot_root, record, params_text, inputs if keep else {}, writes if keep else {}, shadow=shadow, input_keys=input_keys, output_keys=output_keys)
         log.info("saved the snapshot", extra={"snapshot": snapshot.root.location, "frames_saved": record.frames_saved})
     return Result(record, snapshot, dict(frames or {}), dict(planned))
 
 
+def record_summary(record: RunRecord) -> str:
+    """One-line summary shared by termination status, alerts, and CLI output."""
+    return record.error or ("; ".join(record.reasons[:3]) if record.reasons else f"{record.job} {record.status}")
+
+
+def recover_cmd(record: RunRecord) -> str | None:
+    """The recovery command for a run `job resume` can finish, else None."""
+    return f"job resume {record.run_id}" if resumable(record) else None
+
+
 def _done(tracker: Tracker, record: RunRecord) -> None:
     code = record.exit_code if record.exit_code is not None else ExitCode.ERROR
-    summary = record.error or ("; ".join(record.reasons[:3]) if record.reasons else f"{record.job} {record.status}")
-    tracker.recover_cmd = f"job resume {record.run_id}" if resumable(record) else None  # set here: `done` cannot clear it
+    tracker.recover_cmd = recover_cmd(record)  # set here: `done` cannot clear it
     side_effects: SideEffects | None = "committed" if record.status == "published" else "partial" if record.status == "partial" else None
-    tracker.done(ExitCode(code), side_effects=side_effects, summary=summary)
+    tracker.done(ExitCode(code), side_effects=side_effects, summary=record_summary(record))
 
 
 def _summary(record: RunRecord) -> None:
@@ -510,7 +674,7 @@ class Replayed:
 
 
 def replay(  # noqa: PLR0913 -- the run, the request, and where and how to compare
-    job: Job, source: Snapshot, request: Request, *, snapshot_root: Root | None, atol: float = 0.0, clock: Callable[[], datetime] = utc_now
+    job: Job, source: Snapshot, request: Request, *, snapshot_root: Root | None, atol: float = 0.0, rtol: float = 0.0, clock: Callable[[], datetime] = utc_now
 ) -> Replayed:
     """Run a saved run's transform again on its inputs, with the code of the day, and how its writes differ from the
     run's. `request` may change the params and lay data folders and patches over the saved inputs. Reads no source
@@ -524,12 +688,20 @@ def replay(  # noqa: PLR0913 -- the run, the request, and where and how to compa
         raise JobError(msg)
     params = request.params if request.params is not None else source.params_json()
     replaying = replace(
-        request, interval=original.parsed_interval(), params=params, params_source=request.params_source or f"run:{original.run_id}",
-        from_run=source, replay_of=original.run_id, publish=False, labels={**request.labels, "replay_of": original.run_id},
+        request,
+        interval=original.parsed_interval(),
+        params=params,
+        params_source=request.params_source or f"run:{original.run_id}",
+        from_run=source,
+        replay_of=original.run_id,
+        publish=False,
+        labels={**request.labels, "replay_of": original.run_id},
         status_path=Path(os.devnull),  # a replay is not a run of the job, so it leaves the job's termination status alone
-    )  # fmt: skip
+    )
     result = run(job, replaying, Runtime(None, snapshot_root, clock=clock, open_loader=layers_only))
-    return Replayed(result, original, compare_writes(job, source.writes(), {name: entry.writes for name, entry in result.planned.items() if entry.writes is not None}, atol=atol))
+    after = {name: entry.writes for name, entry in result.planned.items() if entry.writes is not None}
+    diffs = compare_writes(job, source.writes(), after, atol=atol, rtol=rtol) if result.ok else {}
+    return Replayed(result, original, diffs)
 
 
 @contextmanager
@@ -539,19 +711,151 @@ def layers_only() -> Generator[Loader]:
     yield Loader({FILE: FileSource()}, missing=lambda name, reader: f"{reader} reads from {name}, and this run reads only files: give its folder a file for it")
 
 
-def compare_writes(job: Job | None, before: Mapping[str, Writes], after: Mapping[str, Writes], *, atol: float = 0.0) -> dict[str, dict[str, FrameDiff]]:
+def _removal_frame(removal: Removal | None) -> pd.DataFrame:
+    columns = ("scope", "column", "start", "end")
+    if removal is None:
+        return pd.DataFrame({col: pd.Series([], dtype="str") for col in columns})
+    has_within = removal.within is not None
+    has_matching = removal.matching is not None
+    scope = "range+matching" if has_within and has_matching else "range" if has_within else "matching" if has_matching else "all"
+    row = {
+        "scope": scope,
+        "column": removal.within.column if removal.within is not None else None,
+        "start": removal.within.start.isoformat() if removal.within is not None else None,
+        "end": removal.within.end.isoformat() if removal.within is not None else None,
+    }
+    return pd.DataFrame({col: pd.Series([row[col]], dtype="str") for col in columns})
+
+
+_NUMPY_NULLABLE: dict[str, tuple[object, str]] = {"b": (pd.NA, "boolean"), "i": (pd.NA, "Int64"), "u": (pd.NA, "UInt64"), "f": (np.nan, "float64")}
+
+
+def _null_series(length: int, sample: pd.Series) -> pd.Series:
+    dtype = sample.dtype
+    if isinstance(dtype, pd.ArrowDtype):
+        return pd.Series(pd.arrays.ArrowExtensionArray(pa.nulls(length, dtype.pyarrow_dtype)))
+    if isinstance(dtype, pd.CategoricalDtype) or pd.api.types.is_string_dtype(dtype):
+        return pd.Series([None] * length, dtype="str")
+    if isinstance(dtype, np.dtype):
+        missing, target = _NUMPY_NULLABLE.get(dtype.kind, (pd.NaT, dtype))
+        return pd.Series([missing] * length, dtype=target)
+    return pd.Series([pd.NA] * length, dtype=dtype)
+
+
+_MAX_DECIMAL128_PRECISION = 38
+
+
+def _check_tolerance(value: float, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+        msg = f"{name} must be finite and >= 0, got {value!r}"
+        raise ValueError(msg)
+
+
+def _dtype_group(dtype: object) -> str:
+    checks: tuple[tuple[bool, str], ...] = (
+        (isinstance(dtype, pd.ArrowDtype) and bool(pa.types.is_decimal(dtype.pyarrow_dtype)), "decimal"),
+        (isinstance(dtype, pd.CategoricalDtype) or pd.api.types.is_string_dtype(dtype), "string"),  # ty: ignore[invalid-argument-type] -- pandas dtype union
+        (pd.api.types.is_bool_dtype(dtype), "bool"),  # ty: ignore[invalid-argument-type] -- pandas dtype union
+        (pd.api.types.is_integer_dtype(dtype), "int"),  # ty: ignore[invalid-argument-type] -- pandas dtype union
+        (pd.api.types.is_float_dtype(dtype), "float"),  # ty: ignore[invalid-argument-type] -- pandas dtype union
+        (isinstance(dtype, pd.DatetimeTZDtype), f"datetime_tz:{dtype.tz}" if isinstance(dtype, pd.DatetimeTZDtype) else ""),
+        (pd.api.types.is_datetime64_any_dtype(dtype), "datetime"),  # ty: ignore[invalid-argument-type] -- pandas dtype union
+    )
+    for matched, group in checks:
+        if matched:
+            return group
+    return str(dtype)
+
+
+def _as_text_series(series: pd.Series) -> pd.Series:
+    return pd.Series([None if pd.isna(value) else str(value) for value in series.tolist()], index=series.index, dtype="str")
+
+
+def _common_dtype(left: object, right: object, group: str) -> pd.ArrowDtype | pd.DatetimeTZDtype | np.dtype | None:
+    if group == "decimal" and isinstance(left, pd.ArrowDtype) and isinstance(right, pd.ArrowDtype):
+        lp, rp = left.pyarrow_dtype, right.pyarrow_dtype
+        scale = max(lp.scale, rp.scale)
+        precision = max(lp.precision - lp.scale, rp.precision - rp.scale) + scale
+        return pd.ArrowDtype(pa.decimal128(precision, scale)) if precision <= _MAX_DECIMAL128_PRECISION else None
+    if group == "datetime":
+        return np.dtype("datetime64[us]")
+    if group.startswith("datetime_tz:") and isinstance(left, pd.DatetimeTZDtype):
+        return pd.DatetimeTZDtype(unit="us", tz=left.tz)
+    return None
+
+
+def _align_column(left: pd.Series, right: pd.Series) -> tuple[pd.Series, pd.Series]:
+    if left.dtype == right.dtype:
+        return left, right
+    left_group, right_group = _dtype_group(left.dtype), _dtype_group(right.dtype)
+    if left_group == right_group:
+        if left_group in {"int", "float", "bool", "string"}:
+            return left, right
+        common = _common_dtype(left.dtype, right.dtype, left_group)
+        if common is not None:
+            return left.astype(common), right.astype(common)
+    return _as_text_series(left), _as_text_series(right)
+
+
+def _align_frames(left: pd.DataFrame, right: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, bool]:
+    left_cols = [str(col) for col in left.columns]
+    right_cols = [str(col) for col in right.columns]
+    schema_changed = set(left_cols) != set(right_cols)
+    all_cols = list(dict.fromkeys([*left_cols, *right_cols]))
+    left_data: dict[str, pd.Series] = {}
+    right_data: dict[str, pd.Series] = {}
+    for col in all_cols:
+        l_series = left[col] if col in left.columns else _null_series(len(left), right[col])
+        r_series = right[col] if col in right.columns else _null_series(len(right), left[col])
+        left_data[col], right_data[col] = _align_column(l_series, r_series)
+    return pd.DataFrame(left_data, index=left.index), pd.DataFrame(right_data, index=right.index), schema_changed
+
+
+def _schema_diff(left_cols: list[str], right_cols: list[str], before_rows: int, after_rows: int) -> FrameDiff:
+    rows = {
+        "key": pd.Series(["<schema>"], dtype="str"),
+        "kind": pd.Series(["changed"], dtype="str"),
+        "column": pd.Series(["<schema>"], dtype="str"),
+        "before": pd.Series([json.dumps(left_cols)], dtype="str"),
+        "after": pd.Series([json.dumps(right_cols)], dtype="str"),
+    }
+    return FrameDiff(before_rows, after_rows, 0, 0, 0, 1, {"<schema>": 1}, pd.DataFrame(rows, columns=pd.Index(DIFF_COLUMNS)))
+
+
+def compare_writes(job: Job | None, before: Mapping[str, Writes], after: Mapping[str, Writes], *, atol: float = 0.0, rtol: float = 0.0) -> dict[str, dict[str, FrameDiff]]:
     """How two runs' writes differ, by output and operation, matched by each output's key."""
+    _check_tolerance(atol, "atol")
+    _check_tolerance(rtol, "rtol")
     outputs = job.outputs.declared() if job is not None else {}
     found: dict[str, dict[str, FrameDiff]] = {}
     for name in dict.fromkeys([*before, *after]):
         key = outputs[name].key if name in outputs else ()
-        old = before[name].tables() if name in before else {}
-        new = after[name].tables() if name in after else {}
+        old_writes = before.get(name)
+        new_writes = after.get(name)
+        delete_diff = diff_frames(_removal_frame(old_writes.delete if old_writes else None), _removal_frame(new_writes.delete if new_writes else None), key=())
+        if not delete_diff.same:
+            found.setdefault(name, {})["delete"] = delete_diff
+        old = old_writes.tables() if old_writes is not None else {}
+        new = new_writes.tables() if new_writes is not None else {}
         for operation in dict.fromkeys([*old, *new]):
-            left = frame(old[operation]) if operation in old else _empty_like(new[operation])
-            right = frame(new[operation]) if operation in new else _empty_like(old[operation])
-            usable = tuple(column for column in key if column in left.columns and column in right.columns)
-            difference = diff_frames(left, right, key=usable if len(usable) == len(key) else (), tolerance=atol)
+            raw_left = frame(old[operation]) if operation in old else _empty_like(new[operation])
+            raw_right = frame(new[operation]) if operation in new else _empty_like(old[operation])
+            left_cols = [str(col) for col in raw_left.columns]
+            right_cols = [str(col) for col in raw_right.columns]
+            left, right, schema_changed = _align_frames(raw_left, raw_right)
+            if operation == "delete_matching":
+                effective_key: tuple[str, ...] = ()
+            else:
+                usable = tuple(column for column in key if column in raw_left.columns and column in raw_right.columns)
+                effective_key = usable if len(usable) == len(key) else ()
+            if len(raw_left) == 0 and len(raw_right) == 0:
+                difference = FrameDiff(0, 0, 0, 0, 0, 0)
+            else:
+                if (atol or rtol) and not effective_key and operation != "delete_matching":
+                    log.warning("comparing %s %s without a key: atol/rtol require a key, using exact multiset comparison", name, operation)
+                difference = diff_frames(left, right, key=effective_key, atol=atol if effective_key else 0.0, rtol=rtol if effective_key else 0.0)
+            if difference.same and schema_changed:
+                difference = _schema_diff(left_cols, right_cols, len(raw_left), len(raw_right))
             if not difference.same:
                 found.setdefault(name, {})[operation] = difference
     return found
@@ -561,7 +865,7 @@ def _empty_like(table: pa.Table) -> pd.DataFrame:
     return frame(table.schema.empty_table())
 
 
-def resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool = False, status_path: Path | None = None) -> RunRecord:
+def resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool = False, again: bool = False, status_path: Path | None = None) -> RunRecord:  # noqa: PLR0913 -- resume options are keyword-only
     """Finish publishing a run that failed partway, from its snapshot: the destinations that committed are not written
     again. A sink that began and did not finish, and is not safe to send again, is refused unless `force`."""
     record = source.record()
@@ -571,7 +875,7 @@ def resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool = False,
     tracker.start()
     try:
         with held(source.root / PUBLISH_LOCK):
-            final = _resume(job, source, runtime, force=force, tracker=tracker)
+            final = _resume(job, source, runtime, force=force, again=again, tracker=tracker)
     except BaseException as error:  # a stopped resume is recorded too, and its lock released
         tracker.done(ExitCode.of(error), summary=_headline(error))
         raise
@@ -588,7 +892,7 @@ def resumable(record: RunRecord) -> bool:
     return began and not record.reasons and record.frames_saved
 
 
-def _resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool, tracker: Tracker) -> RunRecord:
+def _resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool, again: bool, tracker: Tracker) -> RunRecord:  # noqa: PLR0913 -- resume options and tracker
     record = source.record()  # read under the lock: another process may have published since
     if record.status == "published":
         log.info("already published")
@@ -598,18 +902,31 @@ def _resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool, tracke
         msg = f"run {record.run_id} is {record.status}{kept}: only a run that passed its checks, began publishing and kept its frames resumes; run it again instead"
         raise JobError(msg)
     outputs = job.outputs.declared()
+    if set(outputs) != set(record.outputs):
+        added = sorted(set(outputs) - set(record.outputs))
+        removed = sorted(set(record.outputs) - set(outputs))
+        msg = f"the job's outputs changed since the run (added {added or 'none'}, removed {removed or 'none'}): resume with the code the run ran"
+        raise JobError(msg)
     for name, output in record.outputs.items():
-        now = outputs.get(name)
-        if now is None or (now.destination, now.target) != (output.destination, output.target):
-            msg = f"{name} is written to {(now.destination, now.target) if now else 'nothing'} now, and the run wrote {(output.destination, output.target)}: resume with the code the run ran"
+        now = outputs[name]
+        if (now.kind, now.destination, now.target) != (output.kind, output.destination, output.target):
+            msg = f"{name} is written as {(now.kind, now.destination, now.target)} now, and the run wrote {(output.kind, output.destination, output.target)}: resume with the code the run ran"
             raise JobError(msg)
     unsafe = [key for key, entry in record.publishes.items() if entry.status == "partial" and ":" in key and not record.outputs[key.partition(":")[2]].rerun_safe]
     if unsafe and not force:
         msg = f"{', '.join(unsafe)} began and did not finish, and sending it again is not safe: what it wrote is unknown. Check it, then resume with --force to send every record again"
         raise JobError(msg)
+    if record.status == "partial":
+        tracker.side_effects = "partial"
+    tracker.recover_cmd = f"job resume {record.run_id}"
     tracker.publishing()
     existing = {key: entry for key, entry in record.publishes.items() if entry.status in {"committed", "skipped"}}
-    return _publish(job, record, source, runtime, again=False, existing=existing)
+    final = _publish(job, record, source, runtime, again=again or record.again, existing=existing)
+    if not keeps_frames(record.snapshot_mode, final):
+        source.drop_frames()
+        final = final.model_copy(update={"frames_saved": False})
+        source.save_record(final)
+    return final
 
 
 @dataclass(frozen=True)
@@ -620,16 +937,15 @@ class Regression:
     error: str | None = None
 
 
-def regress(job: Job, root: Root, *, last: int, atol: float = 0.0, scratch: Root | None = None) -> tuple[list[Regression], int]:
+def regress(job: Job, root: Root, *, last: int, atol: float = 0.0, rtol: float = 0.0, scratch: Root | None = None) -> tuple[list[Regression], int]:  # noqa: PLR0913 -- replay tolerances and options are keyword-only
     """Replay a job's last `last` original published runs that saved their frames, with the code of the day, and how
     each one's writes differ; and how many published runs newer than the oldest replayed were skipped for having no
     frames. Writes nothing but the replays' snapshots in `scratch`."""
     usable: list[Snapshot] = []
     skipped = 0
-    for snapshot in snapshots.runs_of(root, job.name):
+    for snapshot, record in snapshots.iter_runs(root, job.name):
         if len(usable) == last:
             break
-        record = snapshot.record()
         if record.status != "published" or not record.original:
             continue
         if record.frames_saved:
@@ -639,7 +955,7 @@ def regress(job: Job, root: Root, *, last: int, atol: float = 0.0, scratch: Root
     found: list[Regression] = []
     for snapshot in usable:
         try:
-            replayed = replay(job, snapshot, Request(), snapshot_root=scratch, atol=atol)
+            replayed = replay(job, snapshot, Request(), snapshot_root=scratch, atol=atol, rtol=rtol)
         except Exception as error:  # noqa: BLE001 -- one run's failure is reported, and the rest still replay
             found.append(Regression(snapshot.run_id, {}, [], _headline(error)))
             continue

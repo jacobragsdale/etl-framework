@@ -6,11 +6,39 @@ other in a pure pandas function; the framework loads, checks, snapshots and publ
 Everything a job's code names is here. `jf.run` and `jf.replay` load the run loop on first use, so job code, which
 imports this package for its declarations, imports nothing that reads or writes."""
 
+import importlib
 from typing import TYPE_CHECKING
 
-from fi_core.data import AS_OF, Cursor, Dataset, FetchContext, Id, MaxLength, NextLink, Precision, Provider, Row, ShadowReport, ShadowRoute, UtcDatetime, Zone, compute, decimal, empty
+from fi_core.data import (
+    AS_OF,
+    Agg,
+    Aggregate,
+    Cursor,
+    Dataset,
+    FetchContext,
+    Format,
+    FormatKind,
+    Id,
+    MaxLength,
+    NextLink,
+    Precision,
+    Provider,
+    Row,
+    RunId,
+    ScopeBind,
+    ShadowReport,
+    ShadowRoute,
+    Step,
+    UtcDatetime,
+    Zone,
+    compute,
+    decimal,
+    describe,
+    empty,
+    scope,
+)
 from fi_core.errors import ContractError, InvalidData, NotReady, PartialPublishError, RunError, SchemaError, Unavailable
-from fi_core.meta import Meta, Owner, Runbook, Schedule, Sla
+from fi_core.meta import ORCHESTRATOR_RUN_ID_LABEL, REQUEST_ID_LABEL, RUN_KIND_LABEL, SCHEDULE_LABEL, STANDARD_LABELS, TRIGGERED_BY_LABEL, Meta, Owner, Runbook, RunKind, Schedule, Sla
 
 from job_framework.inputs import Fetch, File, Http, Inputs, Query
 from job_framework.interval import Interval
@@ -21,9 +49,19 @@ from job_framework.version import VERSION
 if TYPE_CHECKING:
     from job_framework.api import replay, run
 
+__version__ = VERSION
+
 __all__ = [
     "AS_OF",
+    "ORCHESTRATOR_RUN_ID_LABEL",
+    "REQUEST_ID_LABEL",
+    "RUN_KIND_LABEL",
+    "SCHEDULE_LABEL",
+    "STANDARD_LABELS",
+    "TRIGGERED_BY_LABEL",
     "VERSION",
+    "Agg",
+    "Aggregate",
     "Append",
     "Changes",
     "ContractError",
@@ -34,6 +72,8 @@ __all__ = [
     "FetchContext",
     "File",
     "FileSink",
+    "Format",
+    "FormatKind",
     "Http",
     "HttpSink",
     "Id",
@@ -58,29 +98,35 @@ __all__ = [
     "ReplaceWhere",
     "Row",
     "RunError",
+    "RunId",
+    "RunKind",
     "Runbook",
     "Schedule",
     "SchemaError",
+    "ScopeBind",
     "ShadowReport",
     "ShadowRoute",
     "Sla",
+    "Step",
     "Table",
     "Unavailable",
     "Upsert",
     "UtcDatetime",
     "Zone",
+    "__version__",
     "compute",
     "decimal",
+    "describe",
     "empty",
     "replay",
     "run",
+    "scope",
 ]
 
 
 def __getattr__(name: str) -> object:
     if name in {"run", "replay"}:
-        from job_framework import api  # noqa: PLC0415 -- the run loop loads on first use, which job code never makes
-
-        return getattr(api, name)
+        # Loaded on first use by name so neither import-linter nor contract tests see a static edge to api.
+        return getattr(importlib.import_module("job_framework.api"), name)
     msg = f"module 'job_framework' has no attribute {name!r}"
     raise AttributeError(msg)

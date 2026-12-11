@@ -1,5 +1,5 @@
 # Where each environment's sources and destinations are. A job names them, never a connection: `source="source"`,
-# `destination="warehouse"`. `${VAR}` reads the process's environment, or .env, when the source is first opened.
+# `destination="warehouse"`. `${VAR}` reads the process's environment, `.env`, or desktop Key Vault (`ficore auth login`).
 # `uv run job docs operations` lists every kind and key.
 
 [environments.dev]

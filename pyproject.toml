@@ -1,20 +1,20 @@
 [project]
 name = "job-framework"
-version = "0.3.0"
+version = "0.4.0"
 description = "The run loop batch jobs share: typed inputs and outputs, a pure transform, checks before any write, transactional publishing with a ledger, and snapshots that replay"
 readme = "README.md"
 authors = [{ name = "Jacob Ragsdale", email = "jacobragsdale@pm.me" }]
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
-    "fi-core[all]>=0.2.0",
+    "fi-core[all]>=0.3.0",
+    "numpy>=2.5.4",
+    "openpyxl>=3.1.5",
     "pandas>=3.1.2",
     "pyarrow>=26.0.1",
-    "grimp>=3.20",
     "httpx>=0.29.0",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.2",
-    "python-dotenv>=1.2.1",
 ]
 
 [project.scripts]
@@ -28,7 +28,7 @@ build-backend = "uv_build"
 module-name = "job_framework"
 
 [tool.uv.sources]
-# PORT: replace this path source with the internal package index (or the GitHub tag fi-core v0.2.0) once it is
+# PORT: replace this path source with the internal package index (or the GitHub tag fi-core v0.3.0) once it is
 # published there.
 fi-core = { path = "../fi-core", editable = true }
 
@@ -140,9 +140,6 @@ forbidden_modules = [
     "job_framework.manifest", "job_framework.new", "job_framework.publish", "job_framework.runs",
     "job_framework.runtime", "job_framework.sinks", "job_framework.snapshots", "job_framework.testing",
     "fi_core.data.loader", "fi_core.data.layers", "fi_core.storage", "fi_core.files", "fi_core.http", "fi_core.drivers",
-    "fi_core.environments", "fi_core.logs", "fi_core.manifest", "fi_core.testing", "fi_core.io", "fi_core.auth", "fi_core.cli",
-    "mssql_python", "oracledb", "httpx", "openpyxl", "azure", "msal", "truststore",
-]
-ignore_imports = [
-    "job_framework -> job_framework.api",  # `jf.run` and `jf.replay` load on first use, which job code never makes
+    "fi_core.environments", "fi_core.logs", "fi_core.manifest", "fi_core.status", "fi_core.testing", "fi_core.io", "fi_core.auth", "fi_core.cli",
+    "mssql_python", "oracledb", "httpx", "openpyxl", "azure", "msal", "truststore", "dotenv",
 ]

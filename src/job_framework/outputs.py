@@ -24,15 +24,19 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import InitVar, dataclass
 from datetime import UTC, datetime
-from typing import Self, overload
+from typing import Literal, Self, overload, override
 
 import pandas as pd
 from fi_core.data import Row, columns
+from fi_core.meta import Asset
+
+type OutputKind = Literal["table", "file", "http"]
 
 NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 """An output's, a destination's or a job's name."""
 TABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,127}(\.[A-Za-z_][A-Za-z0-9_$]{0,127})?$")
 FILE_SUFFIXES = (".parquet", ".csv", ".json", ".jsonl", ".xlsx")
+_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,25 @@ class Output:
             raise TypeError(msg)
         return self._name
 
+    @property
+    def kind(self) -> OutputKind:
+        raise NotImplementedError
+
+    @property
+    def write_label(self) -> str:
+        raise NotImplementedError
+
+    @property
+    def publish_key(self) -> str:
+        raise NotImplementedError
+
+    @property
+    def is_manual(self) -> bool:
+        return False
+
+    def asset(self, name: str | None = None) -> Asset:
+        raise NotImplementedError
+
     def __set_name__(self, owner: type, name: str) -> None:
         if not NAME.match(name):
             msg = f"{owner.__qualname__}.{name}: an output's name is lower-case letters, digits and underscores"
@@ -230,6 +253,31 @@ class TableOutput(Output):
             case _:
                 pass
 
+    @property
+    @override
+    def kind(self) -> OutputKind:
+        return "table"
+
+    @property
+    @override
+    def write_label(self) -> str:
+        return type(self.write).__name__
+
+    @property
+    @override
+    def publish_key(self) -> str:
+        return self.destination
+
+    @property
+    @override
+    def is_manual(self) -> bool:
+        return isinstance(self.write, Manual)
+
+    @override
+    def asset(self, name: str | None = None) -> Asset:
+        del name
+        return Asset.table(self.destination, self.table)
+
 
 class FileSink(Output):
     """A file under a `file` destination's root: `.parquet`, `.csv`, `.json`, `.jsonl` or `.xlsx`, by its suffix,
@@ -249,11 +297,30 @@ class FileSink(Output):
         if suffix == ".xlsx" and isinstance(write, Append):
             msg = f"{path}: Append() cannot add to a workbook; write .xlsx with Replace(), or append to .csv or .parquet"
             raise ValueError(msg)
-        if path.startswith(("/", "\\")) or "://" in path or ".." in path.split("/"):
+        if path.startswith(("/", "\\")) or "://" in path or _WINDOWS_DRIVE.match(path) or ".." in re.split(r"[/\\]", path):
             msg = f"{path}: a FileSink's path is relative to its destination's root"
             raise ValueError(msg)
         self.path = path
         self.write = write
+
+    @property
+    @override
+    def kind(self) -> OutputKind:
+        return "file"
+
+    @property
+    @override
+    def write_label(self) -> str:
+        return type(self.write).__name__
+
+    @property
+    @override
+    def publish_key(self) -> str:
+        return f"file:{self.name}"
+
+    @override
+    def asset(self, name: str | None = None) -> Asset:
+        return Asset.file(self.destination, self.path, fallback_name=name or self._name)
 
 
 class HttpSink(Output):
@@ -285,6 +352,25 @@ class HttpSink(Output):
         self.batch_size = batch_size
         self.format_body = format_body
 
+    @property
+    @override
+    def kind(self) -> OutputKind:
+        return "http"
+
+    @property
+    @override
+    def write_label(self) -> str:
+        return "idempotent" if self.idempotent else "not idempotent"
+
+    @property
+    @override
+    def publish_key(self) -> str:
+        return f"http:{self.name}"
+
+    @override
+    def asset(self, name: str | None = None) -> Asset:
+        return Asset.http(self.destination, self.path, fallback_name=name or self._name)
+
 
 def _check_columns(row: type[Row], names: tuple[str, ...], *, what: str) -> None:
     declared = [column.name for column in columns(row)]
@@ -314,9 +400,9 @@ class Outputs:
             msg = f"{type(self).__qualname__} declares no outputs named {unknown}; it declares {list(declared)}"
             raise TypeError(msg)
         for name, output in declared.items():
-            expected = Changes if isinstance(output, TableOutput) and isinstance(output.write, Manual) else pd.DataFrame
+            expected = Changes if output.is_manual else pd.DataFrame
             if not isinstance(values[name], expected):
-                mode = f"{type(output.write).__name__}()" if isinstance(output, TableOutput) else type(output).__name__
+                mode = f"{output.write_label}()" if isinstance(output, TableOutput) else type(output).__name__
                 msg = f"{name} is written with {mode}, so its value is a {expected.__name__}, not a {type(values[name]).__name__}"
                 raise TypeError(msg)
         self.values: Mapping[str, pd.DataFrame | Changes] = values

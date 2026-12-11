@@ -23,21 +23,21 @@ the same snapshot. One input can read another's values, as an API called with a 
 A declaration opens nothing, so job code can import it."""
 
 import inspect
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Literal, override
 
 import pandas as pd
-from fi_core.data import Cursor, Dataset, Empty, FetchFn, NextLink, Provider, Row
+from fi_core.data import Dataset, Empty, FetchFn, Provider, Row
 from fi_core.data import Http as HttpQuery
+from fi_core.data.dataset import Check, Cursor, NextLink
 
 from job_framework.interval import Interval
 
 type Extra = Literal["forbid", "ignore"]
 type OnInvalid = Literal["fail", "drop"]
-type Check = Callable[[pd.DataFrame], None]
 
 
 def _caller_folder() -> Path:
@@ -61,17 +61,49 @@ def _dataset(  # noqa: PLR0913 -- the keywords every factory shares, passed thro
     on_invalid: OnInvalid,
     max_invalid: float,
     check: Check | None,
+    batch_on: str | None,
     batch_size: int | None,
     timeout: float | None,
     max_rows: int | None,
+    cacheable: bool,
 ) -> Dataset:
-    common = {
-        "key": key, "needs": dict(needs), "empty": empty, "extra_columns": extra_columns, "on_invalid": on_invalid, "max_invalid": max_invalid,
-        "check": check, "batch_size": batch_size, "timeout": timeout, "max_rows": max_rows,
-    }  # fmt: skip
+    # Keep single-source datasets single-source unless `rename` needs a Provider (Dataset holds rename on Provider only).
     if rename:
-        return Dataset("", row, providers={source: Provider(source, query, rename=dict(rename))}, **common)  # ty: ignore[invalid-argument-type] -- each value has its keyword's type
-    return Dataset("", row, source=source, query=query, **common)  # ty: ignore[invalid-argument-type] -- each value has its keyword's type
+        return Dataset(
+            "",
+            row,
+            providers={source: Provider(source, query, rename=dict(rename))},
+            key=key,
+            needs=dict(needs),
+            empty=empty,
+            extra_columns=extra_columns,
+            on_invalid=on_invalid,
+            max_invalid=max_invalid,
+            check=check,
+            batch_on=batch_on,
+            batch_size=batch_size,
+            timeout=timeout,
+            max_rows=max_rows,
+            cacheable=cacheable,
+        )
+    return Dataset(
+        "",
+        row,
+        source=source,
+        query=query,
+        key=key,
+        needs=dict(needs),
+        empty=empty,
+        extra_columns=extra_columns,
+        on_invalid=on_invalid,
+        max_invalid=max_invalid,
+        check=check,
+        batch_on=batch_on,
+        batch_size=batch_size,
+        timeout=timeout,
+        max_rows=max_rows,
+        cacheable=cacheable,
+    )
 
 
 def Query(  # noqa: N802, PLR0913 -- a factory named as the declaration it makes; every option is a keyword
@@ -80,26 +112,31 @@ def Query(  # noqa: N802, PLR0913 -- a factory named as the declaration it makes
     source: str,
     sql: str | Path,
     empty: Empty,
+    rename: Mapping[str, str] | None = None,
     key: tuple[str, ...] = (),
     needs: Mapping[str, object] | None = None,
     extra_columns: Extra = "forbid",
     on_invalid: OnInvalid = "fail",
     max_invalid: float = 0.01,
     check: Check | None = None,
+    batch_on: str | None = None,
     batch_size: int | None = None,
     timeout: float | None = None,
     max_rows: int | None = None,
+    cacheable: bool = False,
 ) -> Dataset:
     """Rows a SQL source selects. `sql` ending in `.sql` is a file, relative to the module that declares it; any other
     text is the SQL itself. It binds by name in the database's own style: `%(as_of_date)s` in SQL Server,
     `:as_of_date` in Oracle. A column the row does not declare is refused (`extra_columns="ignore"` for a wide view)."""
     query: str | Path = sql
-    if isinstance(sql, Path) or sql.strip().lower().endswith(".sql"):
-        path = Path(sql)
+    if isinstance(sql, Path):
+        query = sql if sql.is_absolute() else _caller_folder() / sql
+    elif (cleaned := sql.strip()).lower().endswith(".sql"):
+        path = Path(cleaned)
         query = path if path.is_absolute() else _caller_folder() / path
     return _dataset(
-        row, source, query, empty=empty, rename={}, key=key, needs=needs or {}, extra_columns=extra_columns, on_invalid=on_invalid,
-        max_invalid=max_invalid, check=check, batch_size=batch_size, timeout=timeout, max_rows=max_rows,
+        row, source, query, empty=empty, rename=rename or {}, key=key, needs=needs or {}, extra_columns=extra_columns, on_invalid=on_invalid,
+        max_invalid=max_invalid, check=check, batch_on=batch_on, batch_size=batch_size, timeout=timeout, max_rows=max_rows, cacheable=cacheable,
     )  # fmt: skip
 
 
@@ -111,10 +148,13 @@ def File(  # noqa: N802, PLR0913 -- a factory named as the declaration it makes;
     source: str = "file",
     key: tuple[str, ...] = (),
     rename: Mapping[str, str] | None = None,
+    needs: Mapping[str, object] | None = None,
     extra_columns: Extra = "ignore",
     on_invalid: OnInvalid = "fail",
     max_invalid: float = 0.01,
     check: Check | None = None,
+    max_rows: int | None = None,
+    cacheable: bool = False,
 ) -> Dataset:
     """A `.parquet`, `.csv`, `.json` or `.jsonl` file. From the `file` source, a relative path is the declaring
     module's; from a file source the environment defines, its root's. `{as_of_date}` in it is the run's date, and a
@@ -123,8 +163,8 @@ def File(  # noqa: N802, PLR0913 -- a factory named as the declaration it makes;
     if source == "file" and "://" not in path and not Path(path).is_absolute():
         query = str(_caller_folder() / path)
     return _dataset(
-        row, source, query, empty=empty, rename=rename or {}, key=key, needs={}, extra_columns=extra_columns, on_invalid=on_invalid,
-        max_invalid=max_invalid, check=check, batch_size=None, timeout=None, max_rows=None,
+        row, source, query, empty=empty, rename=rename or {}, key=key, needs=needs or {}, extra_columns=extra_columns, on_invalid=on_invalid,
+        max_invalid=max_invalid, check=check, batch_on=None, batch_size=None, timeout=None, max_rows=max_rows, cacheable=cacheable,
     )  # fmt: skip
 
 
@@ -148,9 +188,11 @@ def Http(  # noqa: N802, PLR0913 -- a factory named as the declaration it makes;
     on_invalid: OnInvalid = "fail",
     max_invalid: float = 0.01,
     check: Check | None = None,
+    batch_on: str | None = None,
     batch_size: int | None = None,
     timeout: float | None = None,
     max_rows: int | None = None,
+    cacheable: bool = False,
 ) -> Dataset:
     """Records from a JSON API that an `http` source names. `path`, `params` and `body` may name binds, as
     `{as_of_date}` or a need; `records_path` is the dot-path of the records in each response; `rename` maps a
@@ -159,7 +201,7 @@ def Http(  # noqa: N802, PLR0913 -- a factory named as the declaration it makes;
     query = HttpQuery(path, method=method, params=dict(params or {}), body=body, records_path=records_path, paginate=paginate, max_pages=max_pages, on_404=on_404)
     return _dataset(
         row, source, query, empty=empty, rename=rename or {}, key=key, needs=needs or {}, extra_columns=extra_columns, on_invalid=on_invalid,
-        max_invalid=max_invalid, check=check, batch_size=batch_size, timeout=timeout, max_rows=max_rows,
+        max_invalid=max_invalid, check=check, batch_on=batch_on, batch_size=batch_size, timeout=timeout, max_rows=max_rows, cacheable=cacheable,
     )  # fmt: skip
 
 
@@ -176,29 +218,29 @@ def Fetch(  # noqa: N802, PLR0913 -- a factory named as the declaration it makes
     on_invalid: OnInvalid = "fail",
     max_invalid: float = 0.01,
     check: Check | None = None,
+    batch_on: str | None = None,
     batch_size: int | None = None,
     timeout: float | None = None,
+    max_rows: int | None = None,
+    cacheable: bool = False,
 ) -> Dataset:
     """Rows `using(ctx)` returns, for an API `Http` cannot describe: `ctx.http` is the source's client (its base URL,
     sign-in, timeout and retries from the environment) and `ctx.binds` the run's scope and this input's filled needs.
     It runs while loading, never in the transform, and its rows are saved and replayed like any input's."""
     return _dataset(
         row, source, using, empty=empty, rename=rename or {}, key=key, needs=needs or {}, extra_columns=extra_columns, on_invalid=on_invalid,
-        max_invalid=max_invalid, check=check, batch_size=batch_size, timeout=timeout, max_rows=None,
+        max_invalid=max_invalid, check=check, batch_on=batch_on, batch_size=batch_size, timeout=timeout, max_rows=max_rows, cacheable=cacheable,
     )  # fmt: skip
 
 
 class _Naming(dict[str, object]):
     """A class body's namespace that names each dataset as it is assigned, so a later line can read its columns, as
-    `.given(ids=positions["security_id"])`, before the class exists."""
+    `.given(ids=positions["security_id"])`, before the class exists. Never mutates a shared `Dataset` in place."""
 
     @override
     def __setitem__(self, key: str, value: object) -> None:
-        if isinstance(value, Dataset):
-            if not value.name:
-                object.__setattr__(value, "name", key)
-            elif value.name != key:
-                value = replace(value, name=key)
+        if isinstance(value, Dataset) and value.name != key:
+            value = replace(value, name=key)
         super().__setitem__(key, value)
 
 

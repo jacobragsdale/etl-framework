@@ -6,11 +6,10 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from fi_core import environments
-from fi_core.manifest import JobManifest, Manifest, repo_name, scheduled, write_manifest
-from fi_core.meta import Asset, Partitioning, Schedule, produced_assets
+from fi_core.manifest import JobManifest, Manifest, repo_name, repo_root, scheduled, used_sources, write_manifest
+from fi_core.meta import RUN_KIND_LABEL, SCHEDULE_LABEL, Asset, Partitioning, Schedule, produced_assets
 
-from job_framework.contract import Job, JobError, repo_root
-from job_framework.outputs import TableOutput
+from job_framework.contract import Job, JobError
 from job_framework.runs import scope_problems
 from job_framework.version import FRAMEWORK, VERSION
 
@@ -19,6 +18,10 @@ DEFAULT_PARAMS = "params/default.json"
 
 
 def build(jobs: Sequence[Job], *, environment: environments.Environment | None = None, image: str | None = None, repo: str | None = None) -> Manifest:
+    names = [job.name for job in jobs]
+    if repeated := sorted({name for name in names if names.count(name) > 1}):
+        msg = f"manifest repeats job names {repeated}"
+        raise JobError(msg)
     ordered = sorted(jobs, key=lambda job: job.name)
     name = repo or (repo_name(ordered[0].directory) if ordered else "unknown")
     entries = tuple(entry for job in ordered for entry in _entries(job, environment, image))
@@ -33,9 +36,9 @@ def export(jobs: Sequence[Job], output: Path | None, *, environment: environment
 
 
 def produced(job: Job) -> tuple[Asset, ...]:
-    """The tables a job writes, as assets, then those its Meta names."""
-    tables = [output for output in job.outputs.declared().values() if isinstance(output, TableOutput)]
-    return produced_assets((Asset.table(output.destination, output.table) for output in tables), job.meta)
+    """Every output a job writes (tables, files and HTTP sinks), as assets, then those its Meta names."""
+    derived = (output.asset(name) for name, output in job.outputs.declared().items())
+    return produced_assets(derived, job.meta)
 
 
 def retry_safe(job: Job) -> bool:
@@ -46,15 +49,16 @@ def retry_safe(job: Job) -> bool:
 
 
 def partitioning(job: Job) -> Partitioning:
-    """Daily for a job whose queries or paths name `as_of_date`, as `scope_problems` finds them, else none.
-    `Meta.partitioning`, where it is set, wins in the manifest."""
+    """Daily for a job whose queries or paths name a scope bind (`as_of_date`, `interval_start`, `interval_end`), as
+    `scope_problems` finds them, else none. `Meta.partitioning`, where it is set, wins in the manifest."""
     return "daily" if scope_problems(job, None) else "none"
 
 
 def _entries(job: Job, environment: environments.Environment | None, image: str | None) -> list[JobManifest]:
-    sources = sorted({provider.source for dataset in job.inputs.declared().values() for provider in dataset.all_providers().values()})
+    sources = used_sources(job.inputs.declared(), environment)
     destinations = sorted({output.destination for output in job.outputs.declared().values()})
-    needed = environments.variables(environment, sources=sources, destinations=destinations, plain=(*environments.SELECTORS, SNAPSHOT_ROOT_VAR))
+    plain = (*environments.SELECTORS, *([SNAPSHOT_ROOT_VAR] if environment is None or environment.snapshot_root is None else []))
+    needed = environments.variables(environment, sources=sources, destinations=destinations, alerting=True, plain=plain)
     unscheduled = JobManifest(
         name=job.name,
         framework=FRAMEWORK,
@@ -73,7 +77,8 @@ def _entries(job: Job, environment: environments.Environment | None, image: str 
 
 
 def _args(job: Job, schedule: Schedule | None) -> tuple[str, ...]:
-    return ("run", job.name, *_params_args(job, schedule), "--publish")
+    scheduled_name = f"{job.name}_{schedule.name}" if schedule is not None else job.name
+    return ("run", job.name, *_params_args(job, schedule), "--label", f"{RUN_KIND_LABEL}=scheduled", "--label", f"{SCHEDULE_LABEL}={scheduled_name}", "--publish")
 
 
 def _params_args(job: Job, schedule: Schedule | None) -> list[str]:
@@ -88,7 +93,7 @@ def _params_args(job: Job, schedule: Schedule | None) -> list[str]:
             return []
         msg = f"{job.name}'s schedule {schedule.name if schedule else ''} names {named}, which is not in {job.directory}"
         raise JobError(msg)
-    return ["--params", str(file.relative_to(_repo(job)))]
+    return ["--params", file.resolve().relative_to(_repo(job).resolve()).as_posix()]
 
 
 def _repo(job: Job) -> Path:

@@ -80,11 +80,6 @@ def _takes(function: Callable[..., object], count: int) -> bool:
     return _positional(function) == count
 
 
-def repo_root(directory: Path) -> Path:
-    """The nearest folder at or above `directory` that holds a `pyproject.toml`: the job's repo."""
-    return next((folder for folder in (directory, *directory.parents) if (folder / "pyproject.toml").exists()), directory)
-
-
 def listed() -> dict[str, str]:
     """Every job the installed packages list, by name: its module path."""
     return {entry.name: entry.value for entry in entry_points(group=GROUP)}
@@ -97,7 +92,7 @@ def load(reference: str) -> Job:
     try:
         imported = importlib.import_module(module)
     except ModuleNotFoundError as error:
-        if error.name is not None and module.startswith(error.name):
+        if error.name is not None and (error.name == module or module.startswith(f"{error.name}.")):
             msg = f"no job named {reference!r}: the installed packages list {sorted(jobs) or 'none'}, and it is not a module path"
             raise JobError(msg) from error
         raise
@@ -126,6 +121,10 @@ def read(module: ModuleType) -> Job:
     if inputs is None or outputs is None:
         msg = f"{where} exports no {'Inputs' if inputs is None else 'Outputs'}, a subclass of jf.{'Inputs' if inputs is None else 'Outputs'}"
         raise JobError(msg)
+    for name, dataset in inputs.declared().items():
+        if dataset.per is not None:
+            msg = f"{where}: input {name!r} declares per={dataset.per!r}, which batch jobs do not use because they do not pass portfolios"
+            raise JobError(msg)
     transform = getattr(module, "transform", None)
     if not callable(transform) or _positional(transform) not in {1, 2}:
         msg = f"{where} exports no transform(inputs) -> Outputs, or transform(inputs, params) -> Outputs"

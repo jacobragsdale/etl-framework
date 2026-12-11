@@ -1,16 +1,16 @@
 # Platform architecture and Airflow 3 orchestration
 
-`job-framework` is the firm-wide Python Jobs Framework co-owned by the data platform and infrastructure teams. It runs containerized batch jobs on Airflow 3 and AKS (Azure Kubernetes Service) alongside the infrastructure team's Kustomize deployments repo, connects upstream and downstream of `trellis` morning optimization runs, and converges with `trellis` on the shared `fi-data` and `fi-datasets` layer.
+`job-framework` is the firm-wide Python Jobs Framework co-owned by the data platform and infrastructure teams. It runs containerized batch jobs on Airflow 3 and AKS (Azure Kubernetes Service) alongside the infrastructure team's Kustomize deployments repo, connects upstream and downstream of `trellis` morning optimization runs, and shares `fi-core` (`Row`, `Dataset`, `Loader`, `ShadowRoute`, `environments.toml`, `Root`, `Status`, `Manifest`, exit codes) with `trellis`.
 
 This document explains how `job-framework` fits into the firm's scheduling, deployment, alerting, and data platform architecture, and records the design boundaries and open tradeoffs. For job-authoring syntax, see [Reference](../src/job_framework/docs/reference.md); for core package design history, see [The job-framework design](design.md) and [ADR 0001](adr/0001-pandas-with-arrow-backed-columns.md).
 
 ## Airflow 3 asset-driven orchestration and DAG factory blueprint
 
-Every job repo exports a deterministic `jobs-manifest.json` via `job manifest`, and one central Airflow 3 DAG factory (~150 lines) reads every repo's manifest to generate uniform `KubernetesPodOperator` DAGs. Job authors never write Airflow DAG Python, never hand-wire `Asset` triggers, and never copy-paste retry or Slack callbacks across repos.
+Every job repo exports a deterministic `manifest.json` via `job manifest`, and one central Airflow 3 DAG factory (~150 lines) reads every repo's manifest to generate uniform `KubernetesPodOperator` DAGs. Job authors never write Airflow DAG Python, never hand-wire `Asset` triggers, and never copy-paste retry or Slack callbacks across repos.
 
 ### How `job manifest` / `trellis manifest` feeds the central Airflow 3.4+ DAGs repo
 
-Running `uv run job manifest --environments fi_datasets:environments.toml --environment prod --image ACR_IMAGE@sha256:... --output manifest.json` (or the identical `trellis manifest`) inspects every registered entry point without opening any database or network connection and emits a flat, orchestrator-agnostic `manifest.json` conforming to `fi_core.manifest.Manifest` (`schema_version = 3`).
+Running `uv run job manifest --environments fi_datasets:environments.toml --environment prod --image ACR_IMAGE@sha256:... --output manifest.json` (or the identical `trellis manifest`) inspects every registered entry point without opening any database or network connection and emits a flat, orchestrator-agnostic `manifest.json` conforming to `fi_core.manifest.Manifest` (`schema_version = 3`). Every output derives a canonical `fi://` Asset URI (`fi://table/...`, `fi://file/...`, `fi://http/...`, `fi://trellis/...`), and every scheduled entry includes `--label run_kind=scheduled --label schedule=<name>` in its `args`.
 
 All Airflow-specific code stays strictly quarantined in the central Airflow DAGs repo (~200 lines); `fi-core`, `job-framework`, `trellis`, and job repos contain zero Airflow imports or `AIRFLOW_*` environment variables.
 
@@ -22,7 +22,7 @@ Baseline: **Airflow >= 3.4.0** (pluggable `ExceptionRetryPolicy` + `RetryAction.
 - **Pure pod failure classification:** the DAGs repo's `classify_pod` handles AKS bare-pod 404 vanishes, `DisruptionTarget`, `Evicted` without `DisruptionTarget` (ephemeral-storage fail fast), `OOMKilled`, `ImagePullBackOff`, and `SIGTERM` cleanly before checking exit codes.
 - **Explicit daily business-date partitions:** Computed in `America/New_York` from the DAGs repo's `BusinessCalendar` (US bond-market holidays) and passed via `--as-of YYYY-MM-DD`, avoiding Airflow 3's zero-length cron `data_interval` and UTC date drift.
 - **Container args without program name:** Dockerfiles keep `ENTRYPOINT ["tini", "--", "job"]` (or `trellis`), so KPO passes `arguments=entry.args` (starting with `"run"`) and never overrides `cmds`.
-- **Alerting & freshness safety net:** Production omits `[alerting]` from `environments.toml`; task-level `on_failure_callback` + a 5-minute Morning Freshness Watchdog DAG (with the DAGs repo's formatters) + one external heartbeat handle every failure including OOMKills, evictions, missed upstream assets, and `trellis` runs.
+- **Alerting & freshness safety net:** Production may omit `[alerting]` from `environments.toml` when Airflow owns task-level `on_failure_callback` + a 5-minute Morning Freshness Watchdog DAG + one external heartbeat covering OOMKills, evictions, missed upstream assets, and `trellis` runs.
 
 ```python
 """Central Airflow 3.4+ DAG factory for job-framework and trellis repos.
@@ -121,10 +121,11 @@ class JobPodOperator(KubernetesPodOperator):
 
 def _make_dag(repo: str, job: JobManifest) -> DAG:
     produces = [Asset(name=ref.name, uri=ref.uri) for ref in job.produces]
-    consumes = [Asset(name=item) if "://" not in item else Asset(uri=item) for item in job.consumes]
+    consumes = [Asset(name=ref.name, uri=ref.uri) for ref in job.consumes]
     schedule: Any = AssetAll(*consumes) if consumes else job.schedule
     dag_id = f"{job.framework.split('-')[0]}__{repo}__{job.name}"
     timeout_min = job.timeout_minutes or 30
+    tz = ZoneInfo(job.schedule_timezone or "America/New_York")
     args = list(job.args)
     if job.date_arg == "--as-of":
         args.extend(["--as-of", "{{ params.as_of or macros.ds }}"])
@@ -132,7 +133,7 @@ def _make_dag(repo: str, job: JobManifest) -> DAG:
     with DAG(
         dag_id=dag_id,
         schedule=schedule,
-        start_date=datetime(2026, 1, 1, tzinfo=ZoneInfo("America/New_York")),
+        start_date=datetime(2026, 1, 1, tzinfo=tz),
         catchup=False,
         max_active_runs=1,
         params={"as_of": None},
@@ -169,7 +170,7 @@ for manifest_path in sorted(MANIFEST_DIR.glob("*.json")):
         continue
 ```
 
-Every behavior in the factory is driven strictly by `jobs-manifest.json`. Adding a job to a repo adds an Airflow 3 DAG automatically on the next manifest sync, with zero custom DAG code.
+Every behavior in the factory is driven strictly by `manifest.json`. Adding a job to a repo adds an Airflow 3 DAG automatically on the next manifest sync, with zero custom DAG code.
 
 ## Morning-chain synergy with `trellis`
 
@@ -177,40 +178,41 @@ Upstream `job-framework` data preparation jobs, morning `trellis` portfolio opti
 
 ```text
   [Legacy Control-M / Vendor Feeds]
-          |  (exit code 2 NotReady defers until landed)
+          |  (exit code 3 NotReady defers until landed)
           v
-  +-------------------------------+     +-------------------------------+
-  | job-framework: prep_prices    |     | job-framework: prep_holdings  |
-  | produces:                     |     | produces:                     |
-  |   job://warehouse/prices      |     |   job://warehouse/holdings    |
-  +---------------+---------------+     +---------------+---------------+
-                  |                                     |
-                  +------------------+------------------+
-                                     |  Airflow 3 AssetAll(...)
-                                     v
-                  +-------------------------------------+
-                  | trellis: taxable_sma_morning        |
-                  | consumes: prices, holdings          |
-                  | produces:                           |
-                  |   trellis://sma/morning_orders      |
-                  +------------------+------------------+
-                                     |  Airflow 3 Asset trigger
-                  +------------------+------------------+
-                  |                                     |
-                  v                                     v
-  +-------------------------------+     +-------------------------------+
-  | job-framework: csc_export     |     | job-framework: desk_report    |
-  | FileSink (Parquet/Excel/CSV)  |     | HttpSink (Idempotency-Key)    |
-  | produces:                     |     | produces:                     |
-  |   file://csc/daily_orders     |     |   http://reporting/morning    |
-  +-------------------------------+     +-------------------------------+
+  +-------------------------------------+     +-------------------------------------+
+  | job-framework: prep_prices          |     | job-framework: prep_holdings        |
+  | produces:                           |     | produces:                           |
+  |   fi://table/warehouse/prices       |     |   fi://table/warehouse/holdings     |
+  +------------------+------------------+     +------------------+------------------+
+                     |                                           |
+                     +---------------------+---------------------+
+                                           |  Airflow 3 AssetAll(...)
+                                           v
+                     +-------------------------------------------+
+                     | trellis: taxable_sma_morning              |
+                     | consumes: warehouse.prices,               |
+                     |           warehouse.holdings              |
+                     | produces:                                 |
+                     |   fi://trellis/sma/morning_orders         |
+                     +---------------------+---------------------+
+                                           |  Airflow 3 Asset trigger
+                     +---------------------+---------------------+
+                     |                                           |
+                     v                                           v
+  +-------------------------------------+     +-------------------------------------+
+  | job-framework: csc_export           |     | job-framework: desk_report          |
+  | FileSink (Parquet/Excel/CSV)        |     | HttpSink (Idempotency-Key)          |
+  | produces:                           |     | produces:                           |
+  |   fi://file/csc/daily_orders        |     |   fi://http/reporting/morning       |
+  +-------------------------------------+     +-------------------------------------+
 ```
 
-Because `job-framework` and `trellis` share Arrow-backed Pandas frames (ADR 0001), structured exit codes (`NotReady`, `Unavailable`, `InvalidData`), `environments.toml`, and Airflow 3 Asset URIs:
+Because `job-framework` and `trellis` share `fi-core` (Arrow-backed Pandas frames, structured exit codes, `environments.toml`, `fi://` Asset URIs, and `manifest.json` schema 3):
 
-1. Upstream `job-framework` jobs validate and atomically publish reference tables, prices, and positions before emitting their `job://...` Assets.
+1. Upstream `job-framework` jobs validate and atomically publish reference tables, prices, and positions before emitting their `fi://table/...` Assets.
 2. `trellis` optimizers trigger immediately on `AssetAll(...)` instead of guessing fixed clock delays (for example waiting until 06:45 when prices landed at 06:12).
-3. Downstream CSC and client reporting jobs consume `trellis://...` Assets and publish atomic `FileSink` (Parquet, CSV, JSON, Excel) or idempotent `HttpSink` outputs with full snapshots and replayability.
+3. Downstream CSC and client reporting jobs consume `fi://trellis/...` Assets and publish atomic `FileSink` (`fi://file/...`) or idempotent `HttpSink` (`fi://http/...`) outputs with full snapshots and replayability.
 
 ## Control-M bridge
 
@@ -218,11 +220,11 @@ Migrating hundreds of legacy Control-M jobs onto Airflow 3 happens incrementally
 
 `job-framework` bridges Control-M cleanly without custom Airflow sensors or false-alarm paging:
 
-1. The downstream `job-framework` job declares a cron `schedule` in `Meta` (for example `"0 6 * * 1-5"`) and either sets `empty="fail"` on the Control-M-fed input or writes an explicit readiness check in `check()` / `transform()` that raises `job.NotReady("Control-M extract not complete for trade_date")`.
-2. When the container runs before Control-M finishes, `job run` saves a lightweight snapshot (`failure_kind="not_ready"`), writes `phase="done", outcome="not_ready", exit_code=3` to `/dev/termination-log`, and exits with code `3`.
+1. The downstream `job-framework` job declares a cron `schedule` in `Meta` (for example `"0 6 * * 1-5"`) and either sets `empty="not_ready"` on the Control-M-fed input or writes an explicit readiness check in `check()` / `transform()` that raises `jf.NotReady("Control-M extract not complete for trade_date")`.
+2. When the container runs before Control-M finishes, `job run` saves a lightweight snapshot (`failure_kind="not_ready"`, `frames_saved=false`), writes `phase="done", outcome="not_ready", exit_code=3` to `/dev/termination-log`, and exits with code `3`.
 3. `JobPodOperator` classifies the pod via `classify_pod` and raises `JobNotReady`; Airflow 3.4's native `ExceptionRetryPolicy` (`RetryAction.RESCHEDULE`) reschedules cleanly every 5 minutes without paging.
 4. The Morning Freshness Watchdog DAG emits `sla_warning` if the job hasn't published by `Meta.sla.deadline - warn_before_minutes`.
-5. Once the upstream Control-M job migrates onto Airflow 3 and emits an Asset URI, the downstream job adds that URI to `Meta.consumes` and drops or relaxes its cron fallback — with zero changes to `transform()` or SQL.
+5. Once the upstream Control-M job migrates onto Airflow 3 and emits an Asset URI, the downstream job adds that URI to `Meta.consumes` and drops its cron schedule — with zero changes to `transform()` or SQL.
 
 ## Boundary with the infrastructure team's Kustomize deployments repo
 
@@ -230,101 +232,93 @@ Separation of concerns between job repos, the infrastructure team's Kustomize de
 
 | Concern | Source of truth | Why |
 |---|---|---|
-| Job logic, rows, SQL, `Meta`, Assets, schedule | Job repo (`jobs/JOB/job.py`) | Lives next to the code and is verified by Architecture & Conformance tests. |
-| Orchestration graph, DAGs, Assets, retries, SLA callbacks | Central Airflow 3 DAGs repo (generated from `jobs-manifest.json`) | Schedules and Asset dependencies belong strictly in Airflow 3, never hardcoded in Kustomize `CronJob`s. |
+| Job logic, rows, SQL, `Meta`, Assets, schedule | Job repo (`jobs/JOB/job.py`) | Lives next to the code and is verified by Contract tests. |
+| Orchestration graph, DAGs, Assets, retries, SLA callbacks | Central Airflow 3 DAGs repo (generated from `manifest.json`) | Schedules and Asset dependencies belong strictly in Airflow 3, never hardcoded in Kustomize `CronJob`s. |
 | K8s namespaces, RBAC, ServiceAccounts, ConfigMaps, ExternalSecrets, Pod resources, network policies | the infrastructure team's Kustomize deployments repo (`base/` + `overlays/dev|qa|prod/`) | Platform infrastructure, secret binding (Azure Key Vault / ExternalSecrets), and AKS resource limits stay centrally reviewed and audited. |
 
-The `kubernetes` section of `jobs-manifest.json` acts as the machine-verifiable contract between job repos and the infrastructure team's Kustomize repo. Because `job manifest` statically walks `environments.toml` for every source, destination, and alerting notifier a job touches, CI can diff `kubernetes.required_env_vars` and `kubernetes.required_secrets` against the Kustomize `ConfigMap` and `ExternalSecret` templates for `job-<job>-config` and `job-<job>-secrets`. Missing or stale keys fail CI before deployment instead of crashing pods at 06:00. The split uses `fi_core.environments.variables`, shared with `trellis`, and fails closed: any `${VAR}` not provably safe by name or key (for example `${ORACLE_DSN}`, `${ORACLE_PWD}`, or an unrecognised `${FOO}`) lands in `required_secrets`, so a mistake over-protects a value instead of leaking it into a ConfigMap. A deployment may point every framework at one file with `FI_ENVIRONMENTS` (and `FI_ENVIRONMENT`), which `job-framework` honours ahead of `FI_ENVIRONMENTS`; the shared reader refuses an unknown key in an `[environments.<env>]` section.
+Each `JobManifest` entry in `manifest.json` acts as the machine-verifiable contract between job repos and the infrastructure team's Kustomize repo. Because `job manifest` statically walks `environments.toml` for every active source (including shadow providers), destination, and alerting notifier a job touches (`fi_core.environments.variables(..., alerting=True)`), CI can diff `required_env_vars` and `required_secrets` against the Kustomize `ConfigMap` and `ExternalSecret` templates for `job-<job>-config` and `job-<job>-secrets`. Missing or stale keys fail CI before deployment instead of crashing pods at 06:00. Variable classification fails closed: any `${VAR}` not provably safe by name or key (for example `${ORACLE_DSN}`, `${ORACLE_PWD}`, `${SLACK_WEBHOOK_URL}`, or an unrecognised `${FOO}`) lands in `required_secrets`, so a mistake over-protects a value instead of leaking it into a ConfigMap. Both `trellis` and `job-framework` honour `FI_ENVIRONMENTS` and `FI_ENVIRONMENT`, falling back to a repo-local `environments.toml` or a registered bundled default via `fi_core.environments.discover_default_location()`.
 
 ## Alerting and Cloud Agent triage architecture
 
-Alerting lives inside `job-framework` core (`job_framework.alerts`), configured per environment in `environments.toml` under `[environments.<env>.alerting]`, rather than scattered across Airflow callbacks.
+Opt-in in-job alerting lives inside `job-framework` (`job_framework.alerts`), configured per environment in `environments.toml` under `[environments.<env>.alerting]` (`slack_webhook_url = "${SLACK_WEBHOOK_URL}"`, optional `events`). HTTP posts run through `fi_core.http.open_client` (OS trust store and corporate proxy support).
 
-### Routing and noise suppression
+### Routing and severity
 
-- **Local dev and dry runs never page production:** `AlertPolicy.suppress_dry_run = True` ensures runs without `--publish` or runs with `--data` fixtures emit zero external alerts unless explicitly opted in.
-- **Transient retries stay quiet:** When `Unavailable` (exit code `4`) is retried, orchestrator-boundary alerting stays quiet until retries are exhausted (and in-job alerting under Control-M / local runs honors `JOB_ATTEMPT < JOB_MAX_ATTEMPTS`).
-- **Early Control-M deferrals stay quiet:** Exit code `3` (`NotReady`) reschedules quietly until the Morning Freshness Watchdog crosses `sla.deadline - warn_before_minutes`.
-- **Hard failures, partial publishes, and check failures fire immediately:** Exit code `5` (`InvalidData` / `CheckFailed`), exit code `6` (`PartialPublish`), exit code `1` (unexpected error), `OOMKilled`, and `sla_warning` route immediately by `tier`, owning `team`, and `event`.
+- **Opt-in per environment:** When `[environments.<env>.alerting]` omits `slack_webhook_url`, no external alert is sent (suitable for local dev or AKS environments where Airflow handles alerting centrally).
+- **Severity follows tier:** `tier="critical"` jobs failing checks (`exit_code=5`) or crashing (`exit_code=1`/`4`/`6`) receive `severity="critical"`; `NotReady` (`exit_code=3`) receives `severity="warning"`; successes receive `severity="info"`.
+- **Both `job run` and `job resume` notify:** `job resume` sends an alert on completion or failure, and only runs that `job resume` can finish carry `recover_cmd`.
 
 ### Structured payload for automated Cloud Agent triage
 
-`SlackNotifier` sends both human-readable Block Kit blocks (severity, owner, tier, SLA, blast radius, failing checks, runbook impact and steps, copy-pasteable `job replay` and `job resume` commands) and a machine-readable `metadata` payload (`event_type: "job_framework_alert"`, `event_payload: Alert.model_dump(mode="json")`).
+`SlackNotifier` sends both human-readable Block Kit blocks (severity, owner, tier, SLA, blast radius, failing checks, runbook impact and steps, copy-pasteable `recover_cmd`, each section capped at Slack's 3,000-character limit) and a machine-readable `metadata` payload (`event_type: "fi_job_alert"`, `event_payload: Alert.model_dump(mode="json")`).
 
 When a Slack Cloud Agent subscribes to the alert channel, it reads `metadata.event_payload` directly without scraping markdown:
 
-1. Reads `job`, `run_id`, `exit_code`, `reasons`, `error`, `runbook`, and `blast_radius`.
-2. Runs `job replay JOB RUN_ID` in a read-only sandbox against the production snapshot root to inspect the exact saved inputs and failing rows.
-3. Posts a threaded triage summary in Slack naming the offending keys/columns, whether the failure is upstream data (`exit_code=4`) or a code bug (`exit_code=1`), and—if it is a code bug—opens a draft PR with a failing regression test and `job regress` diff report.
+1. Reads `job`, `run_id`, `partition`, `exit_code`, `reasons`, `error`, `meta.runbook`, and `blast_radius`.
+2. Runs `job replay RUN_ID` in a read-only sandbox against the production snapshot root to inspect the exact saved inputs and failing rows.
+3. Posts a threaded triage summary in Slack naming the offending keys/columns, whether the failure is upstream data (`exit_code=5`) or a code bug (`exit_code=1`), and—if it is a code bug—opens a draft PR with a failing regression test and `job regress` diff report.
 
-## Convergence with `fi-data` and `fi-datasets` (Project One)
+## Convergence on `fi-core` and `fi-datasets` (Project One)
 
-`trellis` already documents the two-package extraction plan in `trellis/docs/shared-datasets-design.md`:
+`job-framework` and `trellis` share the generic `fi-core` runtime engine, and both consume firm-wide dataset catalogs (`fi-datasets`) without changing job or model code:
 
-- **`fi-data` (generic engine, zero finance):** `Row`, `Dataset`, `Provider`, `Loader`, `ShadowRoute`, `Sources`, `environments.toml`, `Root` (`pyarrow.fs`), Arrow schemas, and `NotReady`/`Unavailable`/`InvalidData`.
-- **`fi-datasets` (firm catalog, owned by data and quant engineering):** canonical firm `Row` models, multi-provider `Dataset` definitions (`legacy`, `project_one`, `shadow` reconciliation), custom source adapters (Snowflake, Azure Data Lake, Project One APIs, future Arrow HTTP Gateway), and the packaged `fi_datasets:environments.toml`.
+- **`fi-core` (generic engine, zero finance):** `Row`, `Dataset`, `Provider`, `Loader`, `ShadowRoute`, `environments.toml`, `Root` (`pyarrow.fs`), Arrow schemas, `diff_frames` (`atol`/`rtol`), `params.apply_overrides`, `auth` (Entra + opt-in desktop Key Vault), `Status`, `Manifest`, and `NotReady`/`Unavailable`/`InvalidData`.
+- **`fi-datasets` (firm catalog, owned by data and quant engineering):** canonical firm `Row` models, multi-provider `Dataset` definitions (`legacy`, `project_one`, `shadow` reconciliation), custom source adapters (Snowflake, Azure Data Lake, Project One APIs), and the packaged `fi_datasets:environments.toml` registered via `fi_core.environments`.
 
-`job-framework` is aligned with that convergence path today:
+`job-framework` supports that convergence today:
 
-1. **Arrow-backed Pandas frames (ADR 0001):** Both frameworks use `pandas.DataFrame` with numpy `float64` for floats and `pd.ArrowDtype` for exact decimals, nullable integers, strings, booleans, dates, and UTC timestamps, plus `Row.arrow_schema()` for zero-copy PyArrow compatibility.
+1. **Arrow-backed Pandas frames (ADR 0001):** Both frameworks use `pandas.DataFrame` with numpy `float64` for floats, `str`/`int64`/`bool`/`datetime64` where exact, and `pd.ArrowDtype` for exact decimals, plus `arrow_schema(Row)` and `fi.key` Parquet metadata for zero-copy PyArrow compatibility.
 2. **Identical `environments.toml` and adapter protocol:** `[environments.<env>.sources.<name>]` with lazy `${VAR}` substitution and `kind = "package.module:ClassName"` (`ClassName.open(config)`) means a Snowflake, Data Lake, or Project One adapter written once in `fi-datasets` works in both `trellis` and `job-framework`.
-3. **Zero-code Project One cutover:** Once `job-framework`'s `Inputs` can reference `fi-datasets` `Dataset` definitions alongside local `Query`/`File`/`Http` inputs, flipping a table from `legacy` to `shadow` to `project_one` happens in one `fi_datasets:environments.toml` release with shadow reconciliation reports saved alongside run snapshots.
+3. **Zero-code Project One cutover:** `Inputs` accepts `fi-datasets` `Dataset` definitions directly alongside `Query`/`File`/`Http`/`Fetch`; flipping a table from `legacy` to `shadow` to `project_one` happens in one `environments.toml` release with shadow reconciliation reports saved alongside run snapshots.
 
-### Open design question: `Interval` vs. `as_of_date` vs. no-date jobs
+### Scope model (`Interval` + `--as-of` + unscoped)
 
-We deliberately leave the long-term date model undecided for now so existing `Interval` (and no-interval) jobs continue working cleanly without premature churn. Three shapes exist across the firm's workloads:
+`job-framework` uses `Interval` (half-open UTC `[start, end)`) as the single core primitive, with `--as-of YYYY-MM-DD` constructing the 1-day UTC interval `[day 00:00Z, day+1 00:00Z)` and exposing `as_of_date` alongside `interval_start` and `interval_end`:
 
-| Shape | How it works | Best fit | Tradeoffs |
-|---|---|---|---|
-| **Half-open `Interval` (`START..END`)** (current `job-framework`) | Explicit UTC instant range `[start, end)`; dates parse as midnight UTC. Supports hourly, intraday, daily, and multi-day backfills uniformly, and drives `ReplaceWhere(interval=...)` and ledger overlap checks. | Intraday feeds, trade/event logs, multi-day backfills, audit tables. | Slightly verbose for pure end-of-day jobs (`--interval 2026-11-05..2026-11-06` instead of `--as-of 2026-11-05`); `trellis` and many `fi-datasets` queries take a single business date `as_of_date`. |
-| **Business `as_of_date` (`date`)** (current `trellis` / `fi-datasets`) | Single business date passed as `:as_of_date`. Matches how fixed income pricing, holdings, and portfolio reporting think about EOD snapshots. | EOD holdings, valuations, optimizer runs, daily client reports. | Does not naturally represent sub-day windows or multi-day ranges without adding start/end parameters anyway. |
-| **No-date / whole-dataset** (supported in both) | Neither interval nor `as_of_date`; runs over the full current dataset (for example `Replace()` or `Upsert()` reference masters). | Security master syncs, static lookup tables, reference mappings. | Cannot scope a `ReplaceWhere(interval=...)` delete or append overlap window. |
-
-**Convergence options to evaluate with `fi-datasets`:**
-
-- **Option 1 (Dual convenience, one core primitive):** Keep `Interval` as the core primitive in `job-framework` and add `--as-of YYYY-MM-DD` as syntactic sugar on `job run` that constructs the 1-day `Interval(date, date + 1d)` and exposes `inputs.as_of_date` (or `interval.start.date()`) when the interval is a single UTC day. `fi-datasets` adapters bind `:as_of_date` from single-day intervals and reject multi-day/sub-day intervals explicitly.
-- **Option 2 (Typed run scope union):** Model a job's declared scope as `Scope = IntervalScope | AsOfDateScope | Unscoped`, enforced at contract read time so a job declares exactly which one it accepts.
-
-Option 1 is lowest friction and preserves full backwards compatibility; we will decide after porting the first wave of `fi-datasets` jobs and CSC / quant teams migrations.
+| Shape | How it works | Best fit |
+|---|---|---|
+| **Daily (`--as-of YYYY-MM-DD`)** | 1-day UTC `Interval`; binds `as_of_date`, `interval_start`, `interval_end`. `manifest.json` infers `partitioning="daily"`, `date_arg="--as-of"`. | EOD holdings, prices, valuations, daily client reports. |
+| **Multi-day / intraday (`--interval START..END`)** | Arbitrary UTC instant span; binds `interval_start` and `interval_end`. Any query/path naming `as_of_date` fails fast before loading. | Intraday feeds, trade/event logs, multi-day backfills. |
+| **Unscoped (no `--as-of` or `--interval`)** | No interval binds; any query/path naming a scope bind fails fast before loading. `manifest.json` infers `partitioning="none"`. | Security master syncs, static reference tables. |
 
 ## The thirty-line test and lightweight adoption
 
 A firm-wide framework fails if a quant or analyst with a 30-line script (or a quant migrating an R/C++ batch job, or CSC shipping a citizen-dev scheduled extract) faces 200 lines of enterprise boilerplate. "The thirty-line test" is our bar: a simple job must stay roughly 30 lines in one `job.py`, run on a fixture in under a second with zero database setup, and still get exact typing, snapshots, replay, alerting, and Airflow 3 manifest generation for free.
 
-Here is a complete, production-ready `best_effort` job that passes every Architecture and Conformance test:
+Here is a complete, production-ready `best_effort` job that passes every Contract test:
 
 ```python
 from datetime import date
 from decimal import Decimal
 from typing import Annotated
 
-import job_framework as job
+import job_framework as jf
 
 
-class CurvePoint(job.Row):
+class CurvePoint(jf.Row):
     as_of: date
-    tenor: Annotated[str, job.MaxLength(8)]
-    rate: Annotated[Decimal, job.Precision(10, 6)]
+    tenor: Annotated[str, jf.MaxLength(8)]
+    rate: Annotated[Decimal, jf.Precision(10, 6)]
 
 
-Meta = job.Meta(
-    owner=job.Owner(team="Fixed Income Quant", primary="fi-oncall", slack="#fi-quant-alerts"),
+Meta = jf.Meta(
+    owner=jf.Owner(team="Fixed Income Quant", primary="fi-oncall", slack="#fi-quant-alerts"),
     tier="best_effort",
-    runbook=job.Runbook(impact="Intraday curve monitor uses yesterday's marks."),
+    runbook=jf.Runbook(impact="Intraday curve monitor uses yesterday's marks."),
     schedule="30 7 * * 1-5",
 )
 
 
-class Params(job.Params):
+class Params(jf.Params):
     shift_bps: Decimal = Decimal(0)
 
 
-class Inputs(job.Inputs):
-    raw_curve = job.Http(CurvePoint, source="rates_api", path="/curves/{start:%Y-%m-%d}", empty="fail")
+class Inputs(jf.Inputs):
+    raw_curve = jf.Http(CurvePoint, source="rates_api", path="/curves/{as_of_date}", empty="not_ready")
 
 
-class Outputs(job.Outputs):
-    curve = job.FileSink(CurvePoint, path="curves/usd_{start:%Y-%m-%d}.parquet", destination="quant_lake")
+class Outputs(jf.Outputs):
+    curve = jf.FileSink(CurvePoint, path="curves/usd_{as_of_date}.parquet", destination="quant_lake", write=jf.Replace())
 
 
 def transform(inputs: Inputs, params: Params) -> Outputs:
@@ -334,6 +328,6 @@ def transform(inputs: Inputs, params: Params) -> Outputs:
     return Outputs(curve=df)
 ```
 
-Notice what the author did not have to write: no HTTP retry loops, no Parquet atomic temp-file renames, no Arrow schema boilerplate, no Airflow DAG file, no Kustomize env-var spreadsheet, and no Slack webhook formatting. Yet the job gets Arrow-backed exact decimals, exit code `3` rescheduling if the rates API is late, exit code `4` automatic retry on transient HTTP 503s, atomic Parquet writes with a sidecar ledger, deterministic replay, and automatic registration in `manifest.json`.
+Notice what the author did not have to write: no HTTP retry loops, no Parquet atomic temp-file renames, no Arrow schema boilerplate, no Airflow DAG file, no Kustomize env-var spreadsheet, and no Slack webhook formatting. Yet the job gets Arrow-backed exact decimals, exit code `3` rescheduling if the rates API is late, exit code `4` automatic retry on transient HTTP 503s, atomic Parquet writes, deterministic replay, and automatic registration in `manifest.json`.
 
-For non-critical tiers (`standard` and `best_effort`), `Meta` requires only `owner` (team, primary, and Slack or email), `tier`, and a one-line `runbook.impact`. Strict SLA deadlines and step-by-step runbooks are enforced by Architecture tests only when `tier="critical"`, keeping adoption fast for small scripts while holding tier-1 morning jobs to production standards.
+For non-critical tiers (`standard` and `best_effort`), `Meta` requires only `owner` (team, primary, and Slack or email), `tier`, and a one-line `runbook.impact`. Strict SLA deadlines and step-by-step runbooks are enforced only when `tier="critical"`, keeping adoption fast for small scripts while holding tier-1 morning jobs to production standards.

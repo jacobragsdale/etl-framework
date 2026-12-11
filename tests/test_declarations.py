@@ -1,12 +1,16 @@
+import sys
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
 from builders import DAY, META, Price, PriceInputs, PriceOutputs, copy, module, price_job
 
 import job_framework as jf
-from job_framework import changes, contract
+from job_framework import changes, contract, ddl, testing
 from job_framework.contract import JobError
 from job_framework.interval import Interval
 from job_framework.testing import frame, inputs
@@ -165,6 +169,8 @@ def test_frame_fills_defaults_and_conforms() -> None:
 
 def test_job_code_finds_every_name_on_the_package() -> None:
     names = [
+        "VERSION",
+        "__version__",
         "Row",
         "Precision",
         "MaxLength",
@@ -177,6 +183,14 @@ def test_job_code_finds_every_name_on_the_package() -> None:
         "Sla",
         "Runbook",
         "Schedule",
+        "RunId",
+        "RunKind",
+        "RUN_KIND_LABEL",
+        "SCHEDULE_LABEL",
+        "TRIGGERED_BY_LABEL",
+        "ORCHESTRATOR_RUN_ID_LABEL",
+        "REQUEST_ID_LABEL",
+        "STANDARD_LABELS",
         "Params",
         "Inputs",
         "Outputs",
@@ -191,8 +205,16 @@ def test_job_code_finds_every_name_on_the_package() -> None:
         "NextLink",
         "Cursor",
         "FetchContext",
+        "ScopeBind",
+        "scope",
         "compute",
         "AS_OF",
+        "Format",
+        "FormatKind",
+        "Agg",
+        "Aggregate",
+        "Step",
+        "describe",
         "Table",
         "FileSink",
         "HttpSink",
@@ -215,3 +237,147 @@ def test_job_code_finds_every_name_on_the_package() -> None:
     ]
     assert [name for name in names if not hasattr(jf, name)] == []
     assert set(names) <= set(jf.__all__)
+    assert jf.__version__ == jf.VERSION
+    assert testing.__all__ == ["FORBIDDEN", "ContractTests", "frame", "inputs"]
+
+
+def test_compact_iso_dates_parse_in_interval_ranges() -> None:
+    assert Interval.parse("20261105..20261106") == Interval.parse("2026-11-05..2026-11-06")
+    assert Interval.parse("20261105") == Interval.day(DAY)
+
+
+def test_inputs_support_rename_needs_max_rows_batch_on_cacheable_and_copy_on_assign() -> None:
+    query = jf.Query(Price, source="db", sql="  sql/prices.sql  ", empty="allow", rename={"security_id": "sec_id"}, batch_on="ids", cacheable=True, needs={"ids": list[str]})
+    assert query.providers["db"].query == HERE / "sql" / "prices.sql"
+    assert query.providers["db"].rename == {"security_id": "sec_id"}
+    assert (query.batch_on, query.cacheable) == ("ids", True)
+
+    file_ds = jf.File(Price, path="prices/{region}.csv", needs={"region": str}, max_rows=10, cacheable=False, empty="allow")
+    assert (file_ds.needs, file_ds.max_rows, file_ds.cacheable) == ({"region": str}, 10, False)
+
+    fetched = jf.Fetch(Price, source="api", using=lambda _c: pd.DataFrame(), max_rows=5, batch_on="ids", cacheable=True, needs={"ids": list[str]}, empty="allow")
+    assert (fetched.max_rows, fetched.batch_on, fetched.cacheable) == (5, "ids", True)
+
+    shared = jf.Query(Price, source="db", sql="SELECT 1", empty="allow")
+
+    class First(jf.Inputs):
+        alpha = shared
+
+    class Second(jf.Inputs):
+        beta = shared
+
+    assert First.declared()["alpha"].name == "alpha"
+    assert Second.declared()["beta"].name == "beta"
+    assert shared.name == ""
+
+
+def test_contract_refuses_input_with_per_and_propagates_inner_import_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class PerInputs(jf.Inputs):
+        prices = jf.Dataset("prices", Price, source="db", query="SELECT 1", per="security_id", empty="allow")
+
+    with pytest.raises(JobError, match=r"declares per="):
+        contract.read(module(tmp_path, Meta=META, Inputs=PerInputs, Outputs=PriceOutputs, transform=copy))
+
+    (tmp_path / "contoso_prefix_mod.py").write_text("import contoso_prefix\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    sys.modules.pop("contoso_prefix_mod", None)
+    with pytest.raises(ModuleNotFoundError, match="contoso_prefix"):
+        contract.load("contoso_prefix_mod")
+
+
+def test_output_polymorphic_helpers_and_windows_path_traversal() -> None:
+    class MixedOutputs(jf.Outputs):
+        daily_prices = jf.Table(Price, destination="warehouse", table="daily_prices", key=("security_id", "price_date"), write=jf.ReplaceWhere(date="price_date"))
+        report = jf.FileSink(Price, destination="files", path="prices/{as_of_date}.csv", write=jf.Replace())
+        feed = jf.HttpSink(Price, destination="api", path="/v1/prices", idempotent=True)
+
+    declared = MixedOutputs.declared()
+    table, file_sink, http_sink = declared["daily_prices"], declared["report"], declared["feed"]
+    assert (table.kind, table.publish_key, table.asset("daily_prices").uri) == ("table", "warehouse", "fi://table/warehouse/daily_prices")
+    assert (file_sink.kind, file_sink.publish_key, file_sink.asset("report").uri) == ("file", "file:report", "fi://file/files/prices")
+    assert (http_sink.kind, http_sink.publish_key, http_sink.asset("feed").uri) == ("http", "http:feed", "fi://http/api/v1/prices")
+    for bad in (r"..\secret.csv", r"sub\..\..\secret.csv", r"C:\secret.csv"):
+        with pytest.raises(ValueError, match="relative"):
+            jf.FileSink(Price, destination="files", path=bad, write=jf.Replace())
+
+
+def test_manual_changes_validation_and_replace_where_missing_column() -> None:
+    class ZonedEvent(jf.Row):
+        event_id: jf.Id
+        at: Annotated[datetime, jf.Zone("America/New_York")]
+
+    class ManualEvents(jf.Outputs):
+        events = jf.Table(ZonedEvent, destination="warehouse", table="events", key=("event_id",), write=jf.Manual())
+
+    class KeylessManual(jf.Outputs):
+        prices = jf.Table(Price, destination="warehouse", table="prices", write=jf.Manual())
+
+    class MatchOutputs(jf.Outputs):
+        prices = jf.Table(Price, destination="warehouse", table="prices", write=jf.ReplaceWhere(matching=("security_id",)))
+
+    ny = ZoneInfo("America/New_York")
+    # Missing range column
+    missing_col = changes.plan(ManualEvents(events=jf.Changes(delete=jf.Delete(within=jf.Range("missing", datetime(2026, 11, 5, tzinfo=UTC), datetime(2026, 11, 6, tzinfo=UTC))))), None)
+    assert any("has no column 'missing'" in r for r in missing_col["events"].reasons)
+    # Non-date range column
+    non_date = changes.plan(ManualEvents(events=jf.Changes(delete=jf.Delete(within=jf.Range("event_id", datetime(2026, 11, 5, tzinfo=UTC), datetime(2026, 11, 6, tzinfo=UTC))))), None)
+    assert any("needs a date or datetime column" in r for r in non_date["events"].reasons)
+    # DST fall-back range: UTC start < UTC end, but New York wall clock goes 01:30 EDT -> 01:15 EST
+    dst_start = datetime(2026, 11, 1, 1, 30, tzinfo=ny, fold=0)
+    dst_end = datetime(2026, 11, 1, 1, 15, tzinfo=ny, fold=1)
+    dst_bad = changes.plan(ManualEvents(events=jf.Changes(delete=jf.Delete(within=jf.Range("at", dst_start, dst_end)))), None)
+    assert any("fall-back" in r for r in dst_bad["events"].reasons)
+    # Delete(matching=...) unknown column & naive datetime
+    bad_match_col = changes.plan(ManualEvents(events=jf.Changes(delete=jf.Delete(matching=pd.DataFrame({"nope": ["a"]})))), None)
+    assert any("has no columns" in r for r in bad_match_col["events"].reasons)
+    naive_match = changes.plan(ManualEvents(events=jf.Changes(delete=jf.Delete(matching=pd.DataFrame({"at": [datetime(2026, 11, 5, 9)]})))), None)
+    assert any("naive" in r.lower() or "zone" in r.lower() for r in naive_match["events"].reasons)
+    # Keyless Manual returning upsert or insert_new
+    sample = frame(Price, {"security_id": "XS1", "price_date": DAY, "close": "1.0"})
+    keyless_upsert = changes.plan(KeylessManual(prices=jf.Changes(upsert=sample)), None)
+    assert any("declares no key" in r for r in keyless_upsert["prices"].reasons)
+    keyless_ins_new = changes.plan(KeylessManual(prices=jf.Changes(insert_new=sample)), None)
+    assert any("declares no key" in r for r in keyless_ins_new["prices"].reasons)
+    # ReplaceWhere(matching=...) when frame is missing the matching column -> SchemaError reason (not KeyError)
+    missing_match = changes.plan(MatchOutputs(prices=pd.DataFrame({"price_date": [DAY], "close": [Decimal("1.0")]})), None)
+    assert missing_match["prices"].writes is None
+    assert missing_match["prices"].reasons
+
+
+def test_ddl_caps_nvarchar_derives_literal_and_id_lengths_refuses_unbounded_key_and_truncates_names() -> None:
+    class RichRow(jf.Row):
+        record_id: jf.Id
+        side: Literal["bid", "ask"]
+        exact_cap: Annotated[str, jf.MaxLength(4000)]
+        notes: Annotated[str, jf.MaxLength(5000)]
+
+    mssql = ddl.create_table("dbo.rich_table", RichRow, ("record_id", "side"), "mssql")
+    assert "[record_id] NVARCHAR(64) NOT NULL" in mssql
+    assert "[side] NVARCHAR(3) NOT NULL" in mssql
+    assert "[exact_cap] NVARCHAR(4000) NOT NULL" in mssql
+    assert "[notes] NVARCHAR(MAX) NOT NULL" in mssql
+
+    oracle = ddl.create_table("rich_table", RichRow, ("record_id", "side"), "oracle")
+    assert '"RECORD_ID" VARCHAR2(64 CHAR) NOT NULL' in oracle
+    assert '"SIDE" VARCHAR2(3 CHAR) NOT NULL' in oracle
+    assert '"NOTES" CLOB NOT NULL' in oracle
+
+    class UnboundedKey(jf.Row):
+        name: str
+        close: Annotated[Decimal, jf.Precision(18, 6)]
+
+    with pytest.raises(ValueError, match="MaxLength"):
+        ddl.create_table("dbo.bad_pk", UnboundedKey, ("name",), "mssql")
+    with pytest.raises(ValueError, match="MaxLength"):
+        ddl.create_table("bad_pk", UnboundedKey, ("name",), "oracle")
+
+    with pytest.raises(ValueError, match=r"TABLE or SCHEMA\.TABLE"):
+        ddl.ledger("dbo.bad; DROP TABLE x", "mssql")
+
+    long_name = "dbo." + "a" * 124
+    long_ddl = ddl.create_table(long_name, RichRow, ("record_id",), "mssql")
+    pk_name = long_ddl.split("CONSTRAINT ", 1)[1].split(" ", 1)[0]
+    assert len(pk_name) <= 128
+    ledger_ddl = ddl.ledger(long_name, "mssql")
+    ix_name = ledger_ddl.split("CREATE INDEX ", 1)[1].split(" ", 1)[0]
+    assert len(ix_name) <= 128

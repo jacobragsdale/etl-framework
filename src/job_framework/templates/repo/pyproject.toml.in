@@ -2,7 +2,7 @@
 name = "{repo}"
 version = "0.1.0"
 requires-python = ">=3.14"
-dependencies = ["job-framework>={version},<0.{next_minor}", "pandas>=3.1.2"]
+dependencies = ["job-framework>={version},<{upper_bound}", "pandas>=3.1.2"]
 
 [project.entry-points."job_framework.jobs"]
 {job} = "jobs.{job}.job"
@@ -40,7 +40,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"**/tests/**" = ["S101", "PLR2004", "DTZ001"]  # pytest's assert; literal expectations; a naive datetime is a database's value, in its column's zone
+"**/tests/**" = ["S101", "PLR2004", "INP001", "DTZ001"]  # pytest's assert; literal expectations; tests are not packages; a naive datetime is a database's value, in its column's zone
 "**/job.py" = ["ARG001"]  # a job's hooks share their signatures, so a hook may leave an argument unused
 
 [tool.ruff.lint.isort]
