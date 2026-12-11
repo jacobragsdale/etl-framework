@@ -11,9 +11,9 @@ line and `job_framework.api` share. Every run takes the same steps, each of whic
 5. Save the snapshot.
 6. Publish, if asked and nothing gave a reason not to (exit 6 when some destinations committed and one failed).
 
-`fi_job_contract.TerminationTracker` writes the run's phase as it goes, `started`, `loaded`, `publishing`, `done`,
-whatever ends it; once publishing has begun it never reports that nothing was written. Its `recover_cmd` is set while
-`job resume` can finish the run's publish, and only then.
+`fi_core.status.Tracker` writes the run's phase as it goes, `started`, `loaded`, `publishing`, `done`, whatever ends
+it; once publishing has begun it never reports that nothing was written. Its `recover_cmd` is set while `job resume`
+can finish the run's publish, and only then.
 
 One process publishes a run at a time: `job run --publish` and `job resume` hold `publish.lock` in the run's folder.
 A process that dies without unwinding (SIGKILL, out of memory) leaves it, for a person to delete once that process is
@@ -38,12 +38,11 @@ from fi_core.data.loader import Loader, load_all
 from fi_core.data.shadow import ShadowReport
 from fi_core.diff import FrameDiff, diff_frames
 from fi_core.environments import FILE
-from fi_core.errors import InvalidData, NotReady, RunError
+from fi_core.errors import ExitCode, InvalidData, NotReady, RunError
 from fi_core.files import FileSource
 from fi_core.logs import bind, failure, timed, utc_now
+from fi_core.status import SideEffects, Tracker
 from fi_core.storage import Root, held
-from fi_job_contract.exit_codes import EXIT_CODE_TO_OUTCOME, EXIT_ERROR, EXIT_INVALID_DATA, EXIT_NOT_READY, EXIT_OK, EXIT_PARTIAL_PUBLISH
-from fi_job_contract.status import TerminationTracker
 from pydantic import ValidationError
 
 from job_framework import changes, publish, snapshots
@@ -132,7 +131,7 @@ class Result:
 
     @property
     def exit_code(self) -> int:
-        return self.record.exit_code if self.record.exit_code is not None else EXIT_OK if self.ok else EXIT_ERROR
+        return self.record.exit_code if self.record.exit_code is not None else ExitCode.OK if self.ok else ExitCode.ERROR
 
     def writes(self, output: str) -> Writes | None:
         return self.planned[output].writes if output in self.planned else None
@@ -170,7 +169,7 @@ def run(job: Job, request: Request, runtime: Runtime) -> Result:
     code; the termination status says too, whatever ends it."""
     run_id = snapshots.new_run_id()
     bind(run_id=run_id, job=job.name)
-    tracker = TerminationTracker(FRAMEWORK, job.name, partition=request.interval.partition if request.interval else None, run_id=run_id, path=request.status_path)
+    tracker = Tracker(FRAMEWORK, job.name, partition=request.interval.partition if request.interval else None, run_id=run_id, path=request.status_path)
     tracker.start()
     base = RunRecord(
         run_id=run_id, job=job.name, module=job.module, version=VERSION, git_sha=request.git_sha, started_at=runtime.clock(),
@@ -186,36 +185,36 @@ def run(job: Job, request: Request, runtime: Runtime) -> Result:
         result = _finish(stop.record, runtime, None, {}, {}, request.snapshot_mode)
     except Exception as error:  # noqa: BLE001 -- failure() logs it, with its traceback where it is a bug
         failure(log, "the run failed", error)
-        record = base.model_copy(update={"error": _headline(error), "exit_code": _code(error), "failure_kind": _kind(_code(error)), "finished_at": runtime.clock()})
+        record = base.model_copy(update={"error": _headline(error), "exit_code": ExitCode.of(error), "failure_kind": _kind(ExitCode.of(error)), "finished_at": runtime.clock()})
         try:
             result = _finish(record, runtime, None, {}, {}, request.snapshot_mode)
         except Exception:
             log.exception("could not save the failed run's record")
             result = Result(record, None)
     except BaseException as error:
-        tracker.fail(EXIT_ERROR, summary=f"stopped: {_headline(error)}")
+        tracker.done(ExitCode.ERROR, summary=f"stopped: {_headline(error)}")
         raise
     _summary(result.record)
     _done(tracker, result.record)
     return result
 
 
-def _run(job: Job, request: Request, runtime: Runtime, base: RunRecord, tracker: TerminationTracker) -> Result:
+def _run(job: Job, request: Request, runtime: Runtime, base: RunRecord, tracker: Tracker) -> Result:
     def stop(code: int, *, reasons: Sequence[str] = (), error: str | None = None) -> _Stop:
         return _Stop(base.model_copy(update={"reasons": list(reasons), "error": error, "exit_code": code, "failure_kind": _kind(code), "finished_at": runtime.clock()}))
 
     try:
         params, params_text = read_params(job, request.params, request.overrides)
     except (ValidationError, ValueError, JobError) as error:
-        raise stop(EXIT_ERROR, error=f"params: {error}") from error
+        raise stop(ExitCode.ERROR, error=f"params: {error}") from error
     base = base.model_copy(update={"params_sha256": snapshots.params_digest(params_text) if params_text is not None else None})
     datasets = job.inputs.declared()
     if problems := scope_problems(job, request.interval):
-        raise stop(EXIT_ERROR, reasons=problems)
+        raise stop(ExitCode.ERROR, reasons=problems)
     outputs = job.outputs.declared()
     specs = check_destinations(outputs, runtime, publishing=request.publish)
     if specs:
-        raise stop(EXIT_INVALID_DATA if not any(reason.startswith("config: ") for reason in specs) else EXIT_ERROR, reasons=specs)
+        raise stop(ExitCode.INVALID_DATA if not any(reason.startswith("config: ") for reason in specs) else ExitCode.ERROR, reasons=specs)
     layers: list[Layer] = [FolderLayer(Root.at(folder)) for folder in request.layers]
     if request.from_run is not None:
         layers.append(SnapshotLayer(request.from_run.root))
@@ -226,8 +225,8 @@ def _run(job: Job, request: Request, runtime: Runtime, base: RunRecord, tracker:
             loaded = load_all(scoped, datasets, scope, layers=layers, patches=patches)
     except Exception as error:
         failure(log, "could not load the inputs", error)
-        raise stop(_code(error), error=_headline(error)) from error
-    tracker.mark_loaded()
+        raise stop(ExitCode.of(error), error=_headline(error)) from error
+    tracker.loaded()
     base = base.model_copy(update={"inputs": dict(loaded.reads)})
     inputs = job.inputs(loaded.frames, interval=request.interval)
     planned, reasons, code = _transform(job, inputs, params, request.interval)
@@ -236,13 +235,13 @@ def _run(job: Job, request: Request, runtime: Runtime, base: RunRecord, tracker:
     if reasons or not request.publish:
         done = record.model_copy(update={"status": "failed" if reasons else "checked", "reasons": reasons, "exit_code": code, "failure_kind": _kind(code), "finished_at": runtime.clock()})
         return _finish(done, runtime, params_text, arrow_inputs, planned, request.snapshot_mode, frames=loaded.frames, shadow=loaded.shadow)
-    publishing = record.model_copy(update={"status": "publishing", "exit_code": EXIT_PARTIAL_PUBLISH, "failure_kind": "publishing"})
+    publishing = record.model_copy(update={"status": "publishing", "exit_code": ExitCode.PARTIAL_PUBLISH, "failure_kind": "publishing"})
     saved = _finish(publishing, runtime, params_text, arrow_inputs, planned, "full", frames=loaded.frames, shadow=loaded.shadow)
     snapshot = saved.snapshot
     if snapshot is None:
-        raise stop(EXIT_ERROR, error="a run that publishes saves its snapshot first: set JOB_FRAMEWORK_SNAPSHOT_ROOT, or snapshot_root in the environment")
+        raise stop(ExitCode.ERROR, error="a run that publishes saves its snapshot first: set JOB_FRAMEWORK_SNAPSHOT_ROOT, or snapshot_root in the environment")
     tracker.recover_cmd = f"job resume {record.run_id}"  # from here a process that dies leaves a publish to finish
-    tracker.mark_publishing()
+    tracker.publishing()
     try:
         with held(snapshot.root / PUBLISH_LOCK):
             final = _publish(job, saved.record, snapshot, runtime, again=request.again, existing={})
@@ -283,12 +282,12 @@ def _published(record: RunRecord, publishes: Mapping[str, PublishRecord], output
     wrote = any(entry.status in {"committed", "partial"} for entry in publishes.values())
     status: Status
     if len(done) == len(expected):
-        status, code = "published", EXIT_OK
+        status, code = "published", ExitCode.OK
     elif wrote:
-        status, code = "partial", EXIT_PARTIAL_PUBLISH
+        status, code = "partial", ExitCode.PARTIAL_PUBLISH
     else:
         failed = next((entry for entry in publishes.values() if entry.status == "failed"), None)
-        status, code = "failed", failed.exit_code if failed is not None and failed.exit_code is not None else EXIT_ERROR
+        status, code = "failed", failed.exit_code if failed is not None and failed.exit_code is not None else ExitCode.ERROR
     error = next((f"{key}: {entry.error}" for key, entry in publishes.items() if entry.error is not None), None)
     return record.model_copy(update={"status": status, "publishes": dict(publishes), "exit_code": code, "failure_kind": _kind(code), "error": error, "finished_at": at})
 
@@ -378,15 +377,15 @@ def _transform(job: Job, inputs: Inputs, params: Params | None, interval: Interv
         with timed(log, "transformed"):
             outputs = job.run_transform(inputs, params)
     except NotReady as error:
-        return {}, [f"not ready: {error}"], EXIT_NOT_READY
+        return {}, [f"not ready: {error}"], ExitCode.NOT_READY
     except InvalidData as error:
-        return {}, [f"invalid data: {error}"], EXIT_INVALID_DATA
+        return {}, [f"invalid data: {error}"], ExitCode.INVALID_DATA
     except Exception as error:
         log.exception("the transform raised")
-        return {}, [f"the transform raised {_headline(error)}{_at(error, job.directory)}"], EXIT_ERROR
+        return {}, [f"the transform raised {_headline(error)}{_at(error, job.directory)}"], ExitCode.ERROR
     planned = changes.plan(outputs, interval)
     reasons = [reason for entry in planned.values() for reason in entry.reasons]
-    code = EXIT_INVALID_DATA if reasons else EXIT_OK
+    code = ExitCode.INVALID_DATA if reasons else ExitCode.OK
     conformed = changes.conformed_outputs(job.outputs, planned)
     if conformed is None:
         log.warning("not running the job's check: an output does not conform to its row")
@@ -394,17 +393,17 @@ def _transform(job: Job, inputs: Inputs, params: Params | None, interval: Interv
         try:
             found = job.run_check(inputs, conformed, params)
             reasons += [f"check: {reason}" for reason in found]
-            code = EXIT_INVALID_DATA if reasons else code
+            code = ExitCode.INVALID_DATA if reasons else code
         except NotReady as error:
             reasons.append(f"check: not ready: {error}")
-            code = EXIT_NOT_READY
+            code = ExitCode.NOT_READY
         except InvalidData as error:
             reasons.append(f"check: {error}")
-            code = EXIT_INVALID_DATA
+            code = ExitCode.INVALID_DATA
         except Exception as error:
             log.exception("the job's check raised")
             reasons.append(f"the job's check raised {_headline(error)}{_at(error, job.directory)}")
-            code = EXIT_ERROR
+            code = ExitCode.ERROR
     for reason in reasons:
         log.warning("not writing: %s", reason)
     return planned, reasons, code
@@ -425,7 +424,7 @@ def _output_record(entry: Planned) -> snapshots.OutputRecord:
 def keeps_frames(mode: SnapshotMode, record: RunRecord) -> bool:
     """Whether a snapshot keeps its Parquet frames: never for a run not ready, which a scheduler polls; otherwise as
     its mode says, `on_failure` keeping them for a run that did not succeed."""
-    if record.exit_code == EXIT_NOT_READY:
+    if record.exit_code == ExitCode.NOT_READY:
         return False
     match mode:
         case "full":
@@ -457,16 +456,12 @@ def _finish(  # noqa: PLR0913, PLR0917 -- the record, and what its snapshot keep
     return Result(record, snapshot, dict(frames or {}), dict(planned))
 
 
-def _done(tracker: TerminationTracker, record: RunRecord) -> None:
-    code = record.exit_code if record.exit_code is not None else EXIT_ERROR
+def _done(tracker: Tracker, record: RunRecord) -> None:
+    code = record.exit_code if record.exit_code is not None else ExitCode.ERROR
     summary = record.error or ("; ".join(record.reasons[:3]) if record.reasons else f"{record.job} {record.status}")
-    tracker.recover_cmd = f"job resume {record.run_id}" if resumable(record) else None  # set here: `fail` cannot clear it
-    if record.status == "published":
-        tracker.finish("ok", side_effects="committed", summary=summary)
-    elif code == EXIT_OK:
-        tracker.finish("ok", summary=summary)
-    else:
-        tracker.fail(code, side_effects="partial" if record.status == "partial" else None, summary=summary)
+    tracker.recover_cmd = f"job resume {record.run_id}" if resumable(record) else None  # set here: `done` cannot clear it
+    side_effects: SideEffects | None = "committed" if record.status == "published" else "partial" if record.status == "partial" else None
+    tracker.done(ExitCode(code), side_effects=side_effects, summary=summary)
 
 
 def _summary(record: RunRecord) -> None:
@@ -483,14 +478,10 @@ def _summary(record: RunRecord) -> None:
     )  # fmt: skip
 
 
-def _code(error: BaseException) -> int:
-    return error.exit_code if isinstance(error, RunError) else EXIT_INVALID_DATA if isinstance(error, InvalidData) else EXIT_ERROR
-
-
 def _kind(code: int | None) -> str | None:
-    if code is None or code == EXIT_OK:
+    if code is None or code == ExitCode.OK:
         return None
-    return EXIT_CODE_TO_OUTCOME.get(code, "error")
+    return ExitCode(code).outcome
 
 
 def _headline(error: BaseException) -> str:
@@ -576,13 +567,13 @@ def resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool = False,
     record = source.record()
     bind(run_id=record.run_id, job=job.name)
     interval = record.parsed_interval()
-    tracker = TerminationTracker(FRAMEWORK, job.name, partition=interval.partition if interval else None, run_id=record.run_id, path=status_path)
+    tracker = Tracker(FRAMEWORK, job.name, partition=interval.partition if interval else None, run_id=record.run_id, path=status_path)
     tracker.start()
     try:
         with held(source.root / PUBLISH_LOCK):
             final = _resume(job, source, runtime, force=force, tracker=tracker)
     except BaseException as error:  # a stopped resume is recorded too, and its lock released
-        tracker.fail(_code(error), summary=_headline(error))
+        tracker.done(ExitCode.of(error), summary=_headline(error))
         raise
     _summary(final)
     _done(tracker, final)
@@ -593,11 +584,11 @@ def resumable(record: RunRecord) -> bool:
     """Whether `job resume` can finish this run's publish: every check passed, publishing began and did not finish,
     and the snapshot kept the writes. A publish that failed on invalid data, as a refused `Append()`, fails the same
     way again, so a run that ends there does not resume."""
-    began = record.status in {"partial", "publishing"} or (record.status == "failed" and bool(record.publishes) and record.exit_code != EXIT_INVALID_DATA)
+    began = record.status in {"partial", "publishing"} or (record.status == "failed" and bool(record.publishes) and record.exit_code != ExitCode.INVALID_DATA)
     return began and not record.reasons and record.frames_saved
 
 
-def _resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool, tracker: TerminationTracker) -> RunRecord:
+def _resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool, tracker: Tracker) -> RunRecord:
     record = source.record()  # read under the lock: another process may have published since
     if record.status == "published":
         log.info("already published")
@@ -616,7 +607,7 @@ def _resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool, tracke
     if unsafe and not force:
         msg = f"{', '.join(unsafe)} began and did not finish, and sending it again is not safe: what it wrote is unknown. Check it, then resume with --force to send every record again"
         raise JobError(msg)
-    tracker.mark_publishing()
+    tracker.publishing()
     existing = {key: entry for key, entry in record.publishes.items() if entry.status in {"committed", "skipped"}}
     return _publish(job, record, source, runtime, again=False, existing=existing)
 

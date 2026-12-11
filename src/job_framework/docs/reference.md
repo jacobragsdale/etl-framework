@@ -28,7 +28,7 @@ retry_safe=None, compute_profile=None, timeout_minutes=None, partitioning=None, 
 | `tier` | `"critical"`, `"standard"` or `"best_effort"`; critical needs an `sla` and runbook steps |
 | `sla` | `jf.Sla(deadline=time(7, 30), timezone="America/New_York")`, or `"07:30"` |
 | `schedule` | a 5-field cron; or `schedules=(jf.Schedule(name=, cron=, params=), ...)`; or `consumes` assets |
-| `retry_safe` | None: derived from the outputs; False always wins |
+| `retry_safe` | None: derived from the outputs; set, it wins |
 | `partitioning` | None: `"daily"` when a query or path names `as_of_date`, else `"none"` |
 
 ## Rows

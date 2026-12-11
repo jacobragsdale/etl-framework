@@ -41,9 +41,8 @@ its interval unless `--as-of` or `--interval` says another, and is refused in `p
 | 5 | invalid_data | fail, and page the owner |
 | 6 | partial_publish | fail, then `job resume RUN` |
 
-Every run writes its phase as it goes (`started`, `loaded`, `publishing`, `done`) with `fi_job_contract`'s
-`TerminationTracker`, to `JOB_STATUS_PATH`, else `/dev/termination-log`. Once publishing has begun, it never
-reports that nothing was written. Its `recover_cmd` is `job resume RUN` while that can finish the run's publish,
+Every run writes its phase as it goes (`started`, `loaded`, `publishing`, `done`) with `fi_core.status.Tracker`, to
+`JOB_STATUS_PATH`, else `/dev/termination-log`. Once publishing has begun, it never reports that nothing was written. Its `recover_cmd` is `job resume RUN` while that can finish the run's publish,
 from the moment publishing begins, so a process killed mid-publish leaves it too; otherwise it is empty. SIGTERM
 stops a run with exit 1, as its status says. `job replay` and `job regress` write no termination status.
 

@@ -3,11 +3,10 @@
 This repo is job-framework, the package batch job repos depend on. A job is a folder in a repo's `jobs/`, whose
 `job.py` exports `Meta`, `Inputs`, `Outputs`, `transform`, and optionally `Params` and `check`. The framework loads
 its inputs, runs its transform, conforms and checks its outputs, saves a snapshot, and with `--publish` writes each
-destination in one transaction with a ledger row. Exit codes are `fi_job_contract`'s.
+destination in one transaction with a ledger row. Exit codes are `fi_core`'s.
 
-job-framework is thin on purpose. Rows, datasets, the loader, drivers, files, HTTP, storage, logs, environments and
-diffs are `fi_core`'s; exit codes, termination status, the manifest and alert formatting are `fi_job_contract`'s.
-Never copy what either already does: call it. The docs for job authors are in `src/job_framework/docs/` and ship with
+job-framework is thin on purpose. Rows, datasets, the loader, drivers, files, HTTP, storage, logs, environments,
+diffs, exit codes, termination status and the manifest are `fi_core`'s. Never copy what it already does: call it. The docs for job authors are in `src/job_framework/docs/` and ship with
 the package; [docs/design.md](docs/design.md) records the first design.
 
 ## Where things are

@@ -1,14 +1,13 @@
 [project]
 name = "job-framework"
-version = "0.2.0"
+version = "0.3.0"
 description = "The run loop batch jobs share: typed inputs and outputs, a pure transform, checks before any write, transactional publishing with a ledger, and snapshots that replay"
 readme = "README.md"
 authors = [{ name = "Jacob Ragsdale", email = "jacobragsdale@pm.me" }]
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
-    "fi-core[all]>=0.1.0",
-    "fi-job-contract>=0.3.1",
+    "fi-core[all]>=0.2.0",
     "pandas>=3.1.2",
     "pyarrow>=26.0.1",
     "grimp>=3.20",
@@ -29,10 +28,9 @@ build-backend = "uv_build"
 module-name = "job_framework"
 
 [tool.uv.sources]
-# PORT: replace these path sources with the internal package index (or the GitHub tags fi-core v0.1.0 and
-# fi-job-contract v0.3.1) once they are published there.
+# PORT: replace this path source with the internal package index (or the GitHub tag fi-core v0.2.0) once it is
+# published there.
 fi-core = { path = "../fi-core", editable = true }
-fi-job-contract = { path = "../fi-job-contract", editable = true }
 
 [dependency-groups]
 dev = [

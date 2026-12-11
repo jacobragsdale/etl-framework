@@ -51,3 +51,20 @@ def test_a_schedule_naming_a_missing_params_file_is_refused(tmp_path: Path) -> N
     meta = META.model_copy(update={"schedules": (Schedule(name="eod", cron="0 18 * * 1-5", params="params/eod.json"),)})
     with pytest.raises(JobError, match=r"params/eod\.json"):
         manifest.build([price_job(tmp_path, Params=Floor, Meta=meta)], repo="contoso-jobs")
+
+
+def test_each_schedule_is_a_job_with_its_own_params(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "contoso-jobs"\n', encoding="utf-8")
+    (tmp_path / "params").mkdir()
+    (tmp_path / "params" / "eod.json").write_text('{"floor": 2}', encoding="utf-8")
+    schedules = (Schedule(name="open", cron="0 9 * * 1-5", params="params/default.json"), Schedule(name="eod", cron="0 18 * * 1-5", params="params/eod.json"))
+    jobs = manifest.build([price_job(tmp_path, Params=Floor, Meta=META.model_copy(update={"schedules": schedules}))], repo="contoso-jobs").jobs
+    assert [(entry.name, entry.schedule, entry.args) for entry in jobs] == [
+        ("contoso_job_eod", "0 18 * * 1-5", ("run", "contoso_job", "--params", "params/eod.json", "--publish")),
+        ("contoso_job_open", "0 9 * * 1-5", ("run", "contoso_job", "--publish")),
+    ]
+
+
+def test_meta_retry_safe_wins_over_the_outputs(tmp_path: Path) -> None:
+    meta = META.model_copy(update={"retry_safe": True})
+    assert manifest.build([price_job(tmp_path, Outputs=AppendOutputs, Meta=meta)], repo="contoso-jobs").jobs[0].retry_safe is True

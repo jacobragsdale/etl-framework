@@ -2,6 +2,11 @@
 
 Architectural review and implementation plan for renaming `etl-framework` to `job-framework`, migrating shared data/runtime plumbing onto **`fi-core`** (with `fi_core.data`) and **`fi-job-contract` v0.3.1**, and redesigning its developer ergonomics, API/HTTP support, production reliability, QA/replay workflow, and pitch documentation.
 
+> [!NOTE]
+> This is the plan for 0.2.0. In 0.3.0 the contract package (exit codes, termination status, the manifest, alert
+> formatting) was folded into `fi-core`, and job-framework depends on `fi-core` alone; the rest of this page records the
+> plan as it was.
+
 ---
 
 ## 1. Executive Summary & Guiding Principle
@@ -52,11 +57,11 @@ No production jobs depend on `etl-framework` yet. Ship **one clean breaking rele
 | Internal contract module | `etl_framework/job.py` | `job_framework/contract.py` | Matches `trellis`; drops `import job as jobs` aliasing. |
 | CLI command | `etl` | `job` | `jobs` is a bash/zsh builtin; `jf` collides with JFrog CLI. Docs always write `uv run job ...` (avoids PowerShell `Get-Job` fallback outside venv). |
 | Entry-point group | `etl_framework.jobs` | `job_framework.jobs` | |
-| Env selection vars | `ETL_ENVIRONMENT(S)` / `FI_ENVIRONMENT(S)` | `FI_ENVIRONMENT`, `FI_ENVIRONMENTS` only | Platform-wide single selector via `fi-core` & `fi-job-contract`. |
-| Framework env prefix | `ETL_*` | `JOB_FRAMEWORK_*` | `..._SNAPSHOT_ROOT`, `..._LOG_LEVEL`, `..._LOG_FORMAT`, `..._GIT_SHA`, `..._PACKAGE_INDEX`. Never `JOB_*` (avoids clash with `fi-job-contract` & K8s). |
+| Env selection vars | `ETL_ENVIRONMENT(S)` / `FI_ENVIRONMENT(S)` | `FI_ENVIRONMENT`, `FI_ENVIRONMENTS` only | Platform-wide single selector via `fi-core`. |
+| Framework env prefix | `ETL_*` | `JOB_FRAMEWORK_*` | `..._SNAPSHOT_ROOT`, `..._LOG_LEVEL`, `..._LOG_FORMAT`, `..._GIT_SHA`, `..._PACKAGE_INDEX`. Never `JOB_*` (avoids clash with the contract's `JOB_*` variables & K8s). |
 | Legacy DB env vars | `ETL_DATABASES__*` | **Deleted** | Replaced by `environments.toml`. |
-| Contract env vars | `JOB_STATUS_PATH`, `JOB_ATTEMPT`, `JOB_MAX_ATTEMPTS` | Unchanged | Owned by `fi-job-contract`. |
-| Manifest & status `framework` | `"etl-framework"` | `"job-framework"` | `fi-job-contract` `Framework = str` is open; zero wire break. |
+| Contract env vars | `JOB_STATUS_PATH`, `JOB_ATTEMPT`, `JOB_MAX_ATTEMPTS` | Unchanged | Owned by `fi-core` (`fi_core.status`). |
+| Manifest & status `framework` | `"etl-framework"` | `"job-framework"` | The manifest's and status's `framework` is an open string; zero wire break. |
 | Asset URI scheme | `fi://` (stale `etl://` in docs) | `fi://` everywhere | Scrub all stale `etl://` examples. |
 | Base runtime error | `EtlError` | `RunError` (from `fi_core.errors`) | Avoids collision with `ContractError` / old `JobError`. |
 | SQL ledger & temp tables | `etl.publishes`, `etl_version`, `#etl_stage`, `#etl_match` | `jobs.publishes` (example), `framework_version` column, `#job_stage`, `#job_match` | Rename-proof ledger column while no prod ledger exists. |

@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 import pytest
-from fi_job_contract.exit_codes import EXIT_CODE_TO_OUTCOME, EXIT_PARTIAL_PUBLISH
+from fi_core.errors import ExitCode
 
 from job_framework import docs
 
@@ -28,7 +28,7 @@ def test_every_python_snippet_runs(page: str, tmp_path: Path) -> None:
 @pytest.mark.parametrize("page", ["reference", "operations"])
 def test_the_exit_code_tables_are_the_contracts(page: str) -> None:
     rows = {int(code): outcome for code, outcome in CODE_ROW.findall(docs.read(page))}
-    assert rows == {code: outcome for code, outcome in EXIT_CODE_TO_OUTCOME.items() if code <= EXIT_PARTIAL_PUBLISH}
+    assert rows == {code.value: code.outcome for code in ExitCode if code <= ExitCode.PARTIAL_PUBLISH}
 
 
 def test_the_readme_snippets_run(tmp_path: Path) -> None:

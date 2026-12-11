@@ -5,8 +5,8 @@ on:
     branches: [main]
   pull_request:
 
-# fi-core and fi-job-contract are path dependencies on sibling checkouts, as pyproject.toml says.
-# PORT: once both are on the internal package index, drop the sibling checkouts and the working-directory.
+# fi-core is a path dependency on a sibling checkout, as pyproject.toml says.
+# PORT: once it is on the internal package index, drop the sibling checkout and the working-directory.
 defaults:
   run:
     working-directory: job-framework
@@ -21,13 +21,8 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: jacobragsdale/fi-core
-          ref: v0.1.0
+          ref: v0.2.0
           path: fi-core
-      - uses: actions/checkout@v5
-        with:
-          repository: jacobragsdale/fi-job-contract
-          ref: v0.3.1
-          path: fi-job-contract
       - uses: astral-sh/setup-uv@v7
         with:
           version: "0.13.13"

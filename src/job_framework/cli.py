@@ -1,5 +1,5 @@
 """The `job` command line. `job run --publish` and `job resume` are the only commands that write to a destination.
-Exit codes are `fi_job_contract.exit_codes`': 0 ok, 1 error, 2 usage, 3 not ready, 4 unavailable, 5 invalid data,
+Exit codes are `fi_core.errors.ExitCode`'s: 0 ok, 1 error, 2 usage, 3 not ready, 4 unavailable, 5 invalid data,
 6 partial publish. Logs go to stderr; what a caller reads (`runs --json`, `show --json`, `manifest`, `docs`) goes to
 stdout alone."""
 
@@ -16,9 +16,8 @@ from pathlib import Path
 from fi_core import environments, logs
 from fi_core.data.layers import FolderLayer, first_date
 from fi_core.diff import FrameDiff
-from fi_core.errors import RunError
+from fi_core.errors import ExitCode, RunError
 from fi_core.storage import Root
-from fi_job_contract.exit_codes import EXIT_ERROR, EXIT_INVALID_DATA, EXIT_OK, EXIT_USAGE
 
 from job_framework import contract, ddl, docs, doctor, manifest, new, runs, runtime, snapshots
 from job_framework.alerts import SlackNotifier, alert
@@ -193,16 +192,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handler(args)
     except argparse.ArgumentTypeError as error:
         sys.stderr.write(f"job: {error}\n")
-        return EXIT_USAGE
+        return ExitCode.USAGE
     except (JobError, LookupError, FileExistsError, FileNotFoundError, ValueError) as error:
         log.error("%s", error)  # noqa: TRY400 -- a mistake to correct, not a crash to debug
-        return EXIT_ERROR
+        return ExitCode.ERROR
     except RunError as error:
         logs.failure(log, "failed", error)
         return error.exit_code
     except KeyboardInterrupt:  # SIGTERM too: the termination status already says exit 1
         log.warning("stopped")
-        return EXIT_ERROR
+        return ExitCode.ERROR
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -272,7 +271,7 @@ def _replay(args: argparse.Namespace) -> int:
     _print_diffs(replayed.diffs, args.samples)
     if not replayed.result.ok:
         return replayed.result.exit_code
-    return EXIT_OK if replayed.same else EXIT_INVALID_DATA
+    return ExitCode.OK if replayed.same else ExitCode.INVALID_DATA
 
 
 def _resume(args: argparse.Namespace) -> int:
@@ -281,7 +280,7 @@ def _resume(args: argparse.Namespace) -> int:
     job = _load_for(source.record(), args.job)
     record = runs.resume(job, source, runs.Runtime(here.environment, here.snapshot_root), force=args.force)
     _print_record(record)
-    return record.exit_code if record.exit_code is not None else EXIT_ERROR
+    return record.exit_code if record.exit_code is not None else ExitCode.ERROR
 
 
 def _runs(args: argparse.Namespace) -> int:
@@ -295,10 +294,10 @@ def _runs(args: argparse.Namespace) -> int:
             break
     if args.json:
         _say(json.dumps([json.loads(record.model_dump_json()) for record in found], indent=2))
-        return EXIT_OK
+        return ExitCode.OK
     for record in found:
         _say(f"{record.run_id}  {record.job:<24} {record.kind:<8} {record.status:<10} exit {record.exit_code}  {record.interval or '-':<24} {record.environment or '-'}")
-    return EXIT_OK
+    return ExitCode.OK
 
 
 def _show(args: argparse.Namespace) -> int:
@@ -308,7 +307,7 @@ def _show(args: argparse.Namespace) -> int:
         _say(record.model_dump_json(indent=2))
     else:
         _print_record(record)
-    return EXIT_OK
+    return ExitCode.OK
 
 
 def _diff(args: argparse.Namespace) -> int:
@@ -320,7 +319,7 @@ def _diff(args: argparse.Namespace) -> int:
         job = None
     diffs = runs.compare_writes(job, a.writes(), b.writes(), atol=args.atol)
     _print_diffs(diffs, args.samples)
-    return EXIT_OK if not diffs else EXIT_INVALID_DATA
+    return ExitCode.OK if not diffs else ExitCode.INVALID_DATA
 
 
 def _regress(args: argparse.Namespace) -> int:
@@ -337,8 +336,8 @@ def _regress(args: argparse.Namespace) -> int:
         _print_diffs(entry.diffs, args.samples, indent="  ")
     _say(f"{len(found)} replayed, {len(changed)} changed, {len(errors)} errors, {skipped} skipped for saving no frames")
     if errors:
-        return EXIT_ERROR
-    return EXIT_INVALID_DATA if changed else EXIT_OK
+        return ExitCode.ERROR
+    return ExitCode.INVALID_DATA if changed else ExitCode.OK
 
 
 def _doctor(args: argparse.Namespace) -> int:
@@ -347,13 +346,13 @@ def _doctor(args: argparse.Namespace) -> int:
     checks = doctor.doctor(job, runs.Runtime(here.environment, here.snapshot_root))
     for check in checks:
         _say(f"{'ok  ' if check.ok else 'FAIL'}  {check.name}: {check.detail}")
-    return EXIT_OK if all(check.ok for check in checks) else EXIT_ERROR
+    return ExitCode.OK if all(check.ok for check in checks) else ExitCode.ERROR
 
 
 def _list(_args: argparse.Namespace) -> int:
     for name, module in sorted(contract.listed().items()):
         _say(f"{name}  {module}")
-    return EXIT_OK
+    return ExitCode.OK
 
 
 def _manifest(args: argparse.Namespace) -> int:
@@ -361,14 +360,14 @@ def _manifest(args: argparse.Namespace) -> int:
     here = _here(args, local_fallback=False)
     found = manifest.export([contract.load(reference) for reference in references], args.output, environment=here.environment, image=args.image, repo=args.repo)
     if args.output is None:
-        _say(json.dumps(found.to_dict(), indent=2, sort_keys=True))
-    return EXIT_OK
+        _say(found.model_dump_json(indent=2))
+    return ExitCode.OK
 
 
 def _ddl(args: argparse.Namespace) -> int:
     if args.ledger is not None:
         _say(ddl.ledger(args.ledger, args.dialect), end="")
-        return EXIT_OK
+        return ExitCode.OK
     if args.job is None:
         msg = "give a job, or --ledger"
         raise argparse.ArgumentTypeError(msg)
@@ -376,7 +375,7 @@ def _ddl(args: argparse.Namespace) -> int:
     for output in job.outputs.declared().values():
         if isinstance(output, TableOutput):
             _say(ddl.create_table(output.table, output.row, output.key, args.dialect))
-    return EXIT_OK
+    return ExitCode.OK
 
 
 def _new(args: argparse.Namespace) -> int:
@@ -386,7 +385,7 @@ def _new(args: argparse.Namespace) -> int:
     else:
         path = new.job(contract.repo_root(Path.cwd()), args.name, template=args.template, install=not args.no_install)
         _say(f"made {path}: uv run job run {args.name} --fixture")
-    return EXIT_OK
+    return ExitCode.OK
 
 
 def _docs(args: argparse.Namespace) -> int:
@@ -394,7 +393,7 @@ def _docs(args: argparse.Namespace) -> int:
         _say("\n".join(docs.pages()))
     else:
         _say(docs.read(args.page), end="")
-    return EXIT_OK
+    return ExitCode.OK
 
 
 def _print_record(record: snapshots.RunRecord) -> None:

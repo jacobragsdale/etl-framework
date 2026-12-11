@@ -3,7 +3,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from fi_job_contract.manifest import load_manifest
+from fi_core.manifest import Manifest
 
 from job_framework import docs
 from job_framework.cli import main
@@ -127,7 +127,7 @@ def test_doctor_names_the_missing_environments_file(here: Path, capsys: pytest.C
 
 def test_manifest_and_ddl(here: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["manifest", EXAMPLE]) == 0
-    found = load_manifest(capsys.readouterr().out)
+    found = Manifest.model_validate_json(capsys.readouterr().out)
     entry = found.jobs[0]
     assert (found.framework, entry.partitioning, entry.date_arg) == ("job-framework", "daily", "--as-of")
     assert "--params" not in entry.args  # it has Params, and no params/default.json: the class's defaults

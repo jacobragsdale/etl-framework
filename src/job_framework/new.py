@@ -19,18 +19,13 @@ _REPO = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
 _JOB = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 # PORT: at work, set JOB_FRAMEWORK_PACKAGE_INDEX to the internal index, so a new repo never falls back to GitHub.
 _INDEX_ENV = "JOB_FRAMEWORK_PACKAGE_INDEX"
-_GIT = {
-    "job-framework": ("https://github.com/jacobragsdale/job-framework", f"v{VERSION}"),
-    "fi-core": ("https://github.com/jacobragsdale/fi-core", "v0.1.0"),
-    "fi-job-contract": ("https://github.com/jacobragsdale/fi-job-contract", "v0.3.1"),
-}
+_GIT = {"job-framework": ("https://github.com/jacobragsdale/job-framework", f"v{VERSION}"), "fi-core": ("https://github.com/jacobragsdale/fi-core", "v0.2.0")}
 
 
 def repo(path: Path, job_name: str, *, template: str = "lean", index: str | None = None, framework_path: Path | None = None, install: bool = True) -> Path:  # noqa: PLR0913 -- every option is a keyword
     """A new repo at `path` with one job. job-framework comes from `index`, from a checkout at `framework_path`
-    (installed editable, with fi-core and fi-job-contract beside it), or, with neither, from the index
-    `JOB_FRAMEWORK_PACKAGE_INDEX` names, else from git at this version's tag. `install=False` leaves out `git init`
-    and `uv sync`."""
+    (installed editable, with fi-core beside it), or, with neither, from the index `JOB_FRAMEWORK_PACKAGE_INDEX`
+    names, else from git at this version's tag. `install=False` leaves out `git init` and `uv sync`."""
     _check_job_name(job_name)
     if path.exists():
         msg = f"{path} already exists: give a new folder"

@@ -7,7 +7,8 @@ in `src/etl_framework/docs/`, describe the result; this page records the initial
 
 > [!NOTE]
 > 0.2.0 renamed etl-framework to job-framework and moved its plumbing (rows, the loader, drivers, storage, logs,
-> environments, diffs) into `fi-core`, and its contract (exit codes, status, the manifest) into `fi-job-contract`.
+> environments, diffs) into `fi-core`, and its contract (exit codes, status, the manifest) into a separate contract
+> package, which 0.3.0 folded into `fi-core` too.
 > `job docs how-a-run-works` describes the result.
 >
 > Later architecture decisions superseded several 0.1.0 choices below: frames moved from Polars to Arrow-backed Pandas

@@ -19,8 +19,8 @@ from builders import CLOCK, DAY, PRICES_SQL, AppendOutputs, FakeSql, Harness, Pr
 from fi_core.data import Bind, Source
 from fi_core.data.loader import Loader
 from fi_core.files import FileSource
+from fi_core.status import Status, read_status
 from fi_core.storage import Root
-from fi_job_contract.status import TerminationStatus, parse_termination_status
 
 import job_framework as jf
 from job_framework import cli, ddl, runs, snapshots
@@ -69,10 +69,8 @@ def writing(folder: Path, outputs: type[jf.Outputs]) -> Job:
     return price_job(folder, Outputs=outputs, transform=lambda inputs: outputs(**dict.fromkeys(outputs.declared(), inputs.prices)))
 
 
-def status(path: Path) -> TerminationStatus:
-    found = parse_termination_status(path.read_text(encoding="utf-8"))
-    assert found is not None
-    return found
+def status(path: Path) -> Status:
+    return read_status(path.read_text(encoding="utf-8"))
 
 
 def answers(*steps: Callable[[httpx.Request], httpx.Response]) -> Callable[[httpx.Request], httpx.Response]:

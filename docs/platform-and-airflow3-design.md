@@ -10,24 +10,24 @@ Every job repo exports a deterministic `jobs-manifest.json` via `job manifest`, 
 
 ### How `job manifest` / `trellis manifest` feeds the central Airflow 3.4+ DAGs repo
 
-Running `uv run job manifest --environments fi_datasets:environments.toml --environment prod --image ACR_IMAGE@sha256:... --output manifest.json` (or the identical `trellis manifest`) inspects every registered entry point without opening any database or network connection and emits a flat, orchestrator-agnostic `manifest.json` conforming to `fi-job-contract` (`schema_version = "2"`).
+Running `uv run job manifest --environments fi_datasets:environments.toml --environment prod --image ACR_IMAGE@sha256:... --output manifest.json` (or the identical `trellis manifest`) inspects every registered entry point without opening any database or network connection and emits a flat, orchestrator-agnostic `manifest.json` conforming to `fi_core.manifest.Manifest` (`schema_version = 3`).
 
-All Airflow-specific code stays strictly quarantined in the central Airflow DAGs repo (~200 lines); `fi-job-contract`, `job-framework`, `trellis`, and job repos contain zero Airflow imports or `AIRFLOW_*` environment variables.
+All Airflow-specific code stays strictly quarantined in the central Airflow DAGs repo (~200 lines); `fi-core`, `job-framework`, `trellis`, and job repos contain zero Airflow imports or `AIRFLOW_*` environment variables.
 
-### Central Airflow 3.4+ DAG factory blueprint (`fi-job-contract` + AKS KPO)
+### Central Airflow 3.4+ DAG factory blueprint (`fi-core` + AKS KPO)
 
 Baseline: **Airflow >= 3.4.0** (pluggable `ExceptionRetryPolicy` + `RetryAction.RESCHEDULE`, `durable=True`, native Asset Partitions) and **`apache-airflow-providers-cncf-kubernetes >= 11.1.0`** (fixes vanished-pod re-entry handling).
 
-- **Unified exit codes + phase-written `/dev/termination-log` (`JOB_STATUS_PATH`):** `0=ok`, `1=error`, `2=usage`, `3=not_ready` (reschedule), `4=unavailable` (retry), `5=invalid_data` (fail fast), `6=partial_publish` (fail fast + `recover_cmd`), `7=partial_rejected` (Trellis: succeed + warn). Soft actions (`3`, `4`, `7`) fire **only** when confirmed by a matching JSON `TerminationStatus` payload.
-- **Pure pod failure classification:** `fi_job_contract.classify_pod` handles AKS bare-pod 404 vanishes, `DisruptionTarget`, `Evicted` without `DisruptionTarget` (ephemeral-storage fail fast), `OOMKilled`, `ImagePullBackOff`, and `SIGTERM` cleanly before checking exit codes.
-- **Explicit daily business-date partitions:** Computed in `America/New_York` from `fi_job_contract.BusinessCalendar` (US bond-market holidays) and passed via `--as-of YYYY-MM-DD`, avoiding Airflow 3's zero-length cron `data_interval` and UTC date drift.
+- **Unified exit codes + phase-written `/dev/termination-log` (`JOB_STATUS_PATH`):** `0=ok`, `1=error`, `2=usage`, `3=not_ready` (reschedule), `4=unavailable` (retry), `5=invalid_data` (fail fast), `6=partial_publish` (fail fast + `recover_cmd`), `7=partial_rejected` (Trellis: succeed + warn). Soft actions (`3`, `4`, `7`) fire **only** when confirmed by a matching JSON `fi_core.status.Status` payload.
+- **Pure pod failure classification:** the DAGs repo's `classify_pod` handles AKS bare-pod 404 vanishes, `DisruptionTarget`, `Evicted` without `DisruptionTarget` (ephemeral-storage fail fast), `OOMKilled`, `ImagePullBackOff`, and `SIGTERM` cleanly before checking exit codes.
+- **Explicit daily business-date partitions:** Computed in `America/New_York` from the DAGs repo's `BusinessCalendar` (US bond-market holidays) and passed via `--as-of YYYY-MM-DD`, avoiding Airflow 3's zero-length cron `data_interval` and UTC date drift.
 - **Container args without program name:** Dockerfiles keep `ENTRYPOINT ["tini", "--", "job"]` (or `trellis`), so KPO passes `arguments=entry.args` (starting with `"run"`) and never overrides `cmds`.
-- **Alerting & freshness safety net:** Production omits `[alerting]` from `environments.toml`; task-level `on_failure_callback` + a 5-minute Morning Freshness Watchdog DAG (using `fi_job_contract` formatters) + one external heartbeat handle every failure including OOMKills, evictions, missed upstream assets, and `trellis` runs.
+- **Alerting & freshness safety net:** Production omits `[alerting]` from `environments.toml`; task-level `on_failure_callback` + a 5-minute Morning Freshness Watchdog DAG (with the DAGs repo's formatters) + one external heartbeat handle every failure including OOMKills, evictions, missed upstream assets, and `trellis` runs.
 
 ```python
 """Central Airflow 3.4+ DAG factory for job-framework and trellis repos.
 
-Reads flat v2 `manifests/*.json` via `fi_job_contract.load_manifest` and isolates each repo manifest so a single
+Reads `manifests/*.json` via `fi_core.manifest.Manifest` and isolates each repo manifest so a single
 malformed file never disables other repos' DAGs.
 """
 
@@ -44,7 +44,8 @@ from airflow.models.dag import DAG
 from airflow.providers.cncf.kubernetes.exceptions import PodNotFoundException
 from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
 from airflow.sdk import Asset, AssetAll, ExceptionRetryPolicy, RetryAction, RetryRule
-from fi_job_contract import BusinessCalendar, JobManifest, PodState, classify_pod, load_manifest
+from fi_core.manifest import JobManifest, Manifest
+from pods import BusinessCalendar, PodState, classify_pod  # the DAGs repo's own
 
 MANIFEST_DIR = Path(os.environ.get("JOB_MANIFEST_DIR", "/opt/airflow/dags/manifests"))
 TEMPLATE_DIR = Path(os.environ.get("POD_TEMPLATE_DIR", "/opt/airflow/pod-templates"))
@@ -135,8 +136,8 @@ def _make_dag(repo: str, job: JobManifest) -> DAG:
         catchup=False,
         max_active_runs=1,
         params={"as_of": None},
-        default_args={"owner": job.meta.owner.team if job.meta else "unknown", "retries": 2, "retry_policy": RETRY_POLICY},
-        tags=[job.framework, repo, f"tier:{job.meta.tier if job.meta else 'unset'}"],
+        default_args={"owner": job.owner.team if job.owner else "unknown", "retries": 2, "retry_policy": RETRY_POLICY},
+        tags=[job.framework, repo, f"tier:{job.tier}"],
     ) as dag:
         JobPodOperator(
             task_id=job.name,
@@ -160,7 +161,7 @@ def _make_dag(repo: str, job: JobManifest) -> DAG:
 
 for manifest_path in sorted(MANIFEST_DIR.glob("*.json")):
     try:
-        repo_manifest = load_manifest(manifest_path.read_bytes())
+        repo_manifest = Manifest.model_validate_json(manifest_path.read_bytes())
         for job_entry in repo_manifest.jobs:
             dag = _make_dag(repo_manifest.repo, job_entry)
             globals()[dag.dag_id] = dag
@@ -219,7 +220,7 @@ Migrating hundreds of legacy Control-M jobs onto Airflow 3 happens incrementally
 
 1. The downstream `job-framework` job declares a cron `schedule` in `Meta` (for example `"0 6 * * 1-5"`) and either sets `empty="fail"` on the Control-M-fed input or writes an explicit readiness check in `check()` / `transform()` that raises `job.NotReady("Control-M extract not complete for trade_date")`.
 2. When the container runs before Control-M finishes, `job run` saves a lightweight snapshot (`failure_kind="not_ready"`), writes `phase="done", outcome="not_ready", exit_code=3` to `/dev/termination-log`, and exits with code `3`.
-3. `JobPodOperator` classifies the pod via `fi_job_contract.classify_pod` and raises `JobNotReady`; Airflow 3.4's native `ExceptionRetryPolicy` (`RetryAction.RESCHEDULE`) reschedules cleanly every 5 minutes without paging.
+3. `JobPodOperator` classifies the pod via `classify_pod` and raises `JobNotReady`; Airflow 3.4's native `ExceptionRetryPolicy` (`RetryAction.RESCHEDULE`) reschedules cleanly every 5 minutes without paging.
 4. The Morning Freshness Watchdog DAG emits `sla_warning` if the job hasn't published by `Meta.sla.deadline - warn_before_minutes`.
 5. Once the upstream Control-M job migrates onto Airflow 3 and emits an Asset URI, the downstream job adds that URI to `Meta.consumes` and drops or relaxes its cron fallback — with zero changes to `transform()` or SQL.
 
@@ -233,7 +234,7 @@ Separation of concerns between job repos, the infrastructure team's Kustomize de
 | Orchestration graph, DAGs, Assets, retries, SLA callbacks | Central Airflow 3 DAGs repo (generated from `jobs-manifest.json`) | Schedules and Asset dependencies belong strictly in Airflow 3, never hardcoded in Kustomize `CronJob`s. |
 | K8s namespaces, RBAC, ServiceAccounts, ConfigMaps, ExternalSecrets, Pod resources, network policies | the infrastructure team's Kustomize deployments repo (`base/` + `overlays/dev|qa|prod/`) | Platform infrastructure, secret binding (Azure Key Vault / ExternalSecrets), and AKS resource limits stay centrally reviewed and audited. |
 
-The `kubernetes` section of `jobs-manifest.json` acts as the machine-verifiable contract between job repos and the infrastructure team's Kustomize repo. Because `job manifest` statically walks `environments.toml` for every source, destination, and alerting notifier a job touches, CI can diff `kubernetes.required_env_vars` and `kubernetes.required_secrets` against the Kustomize `ConfigMap` and `ExternalSecret` templates for `job-<job>-config` and `job-<job>-secrets`. Missing or stale keys fail CI before deployment instead of crashing pods at 06:00. The split uses `fi_job_contract.env_secrets` (v0.2), shared with `trellis`, and fails closed: any `${VAR}` not provably safe by name or key (for example `${ORACLE_DSN}`, `${ORACLE_PWD}`, or an unrecognised `${FOO}`) lands in `required_secrets`, so a mistake over-protects a value instead of leaking it into a ConfigMap. A deployment may point every framework at one file with `FI_ENVIRONMENTS` (and `FI_ENVIRONMENT`), which `job-framework` honours ahead of `FI_ENVIRONMENTS`; the shared reader refuses an unknown key in an `[environments.<env>]` section.
+The `kubernetes` section of `jobs-manifest.json` acts as the machine-verifiable contract between job repos and the infrastructure team's Kustomize repo. Because `job manifest` statically walks `environments.toml` for every source, destination, and alerting notifier a job touches, CI can diff `kubernetes.required_env_vars` and `kubernetes.required_secrets` against the Kustomize `ConfigMap` and `ExternalSecret` templates for `job-<job>-config` and `job-<job>-secrets`. Missing or stale keys fail CI before deployment instead of crashing pods at 06:00. The split uses `fi_core.environments.variables`, shared with `trellis`, and fails closed: any `${VAR}` not provably safe by name or key (for example `${ORACLE_DSN}`, `${ORACLE_PWD}`, or an unrecognised `${FOO}`) lands in `required_secrets`, so a mistake over-protects a value instead of leaking it into a ConfigMap. A deployment may point every framework at one file with `FI_ENVIRONMENTS` (and `FI_ENVIRONMENT`), which `job-framework` honours ahead of `FI_ENVIRONMENTS`; the shared reader refuses an unknown key in an `[environments.<env>]` section.
 
 ## Alerting and Cloud Agent triage architecture
 
@@ -333,6 +334,6 @@ def transform(inputs: Inputs, params: Params) -> Outputs:
     return Outputs(curve=df)
 ```
 
-Notice what the author did not have to write: no HTTP retry loops, no Parquet atomic temp-file renames, no Arrow schema boilerplate, no Airflow DAG file, no Kustomize env-var spreadsheet, and no Slack webhook formatting. Yet the job gets Arrow-backed exact decimals, exit code `3` rescheduling if the rates API is late, exit code `4` automatic retry on transient HTTP 503s, atomic Parquet writes with a sidecar ledger, deterministic replay, and automatic registration in flat v2 `manifest.json`.
+Notice what the author did not have to write: no HTTP retry loops, no Parquet atomic temp-file renames, no Arrow schema boilerplate, no Airflow DAG file, no Kustomize env-var spreadsheet, and no Slack webhook formatting. Yet the job gets Arrow-backed exact decimals, exit code `3` rescheduling if the rates API is late, exit code `4` automatic retry on transient HTTP 503s, atomic Parquet writes with a sidecar ledger, deterministic replay, and automatic registration in `manifest.json`.
 
 For non-critical tiers (`standard` and `best_effort`), `Meta` requires only `owner` (team, primary, and Slack or email), `tier`, and a one-line `runbook.impact`. Strict SLA deadlines and step-by-step runbooks are enforced by Architecture tests only when `tier="critical"`, keeping adoption fast for small scripts while holding tier-1 morning jobs to production standards.

@@ -12,9 +12,9 @@ pandas function; the framework loads, checks, snapshots and publishes the same w
 - **A laptop is enough.** `job run JOB --fixture --publish` runs on the job's fixture and writes Parquet tables in dev,
   with no database and no Docker.
 
-It is built on `fi-core` (rows, datasets, the loader, drivers, files, HTTP, storage, logs, environments) and
-`fi-job-contract` (exit codes, termination status, the manifest, alert formatting), and adds the batch shape:
-intervals, write modes and their change plan, the ledger, file and HTTP sinks, snapshots, and the `job` command.
+It is built on `fi-core` (rows, datasets, the loader, drivers, files, HTTP, storage, logs, environments, exit codes,
+termination status, the manifest), and adds the batch shape: intervals, write modes and their change plan, the
+ledger, file and HTTP sinks, snapshots, and the `job` command.
 
 ## A job
 
@@ -79,4 +79,4 @@ uv sync
 uv run ruff check . && uv run ruff format --check . && uv run ty check && uv run lint-imports && uv run pytest
 ```
 
-`fi-core` and `fi-job-contract` are path dependencies on sibling checkouts (see `pyproject.toml`).
+`fi-core` is a path dependency on a sibling checkout (see `pyproject.toml`).

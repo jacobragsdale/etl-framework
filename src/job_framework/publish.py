@@ -21,10 +21,9 @@ from typing import Literal
 
 from fi_core.data import Destination, Row, Table, Within, check_table, check_values, columns
 from fi_core.environments import NoopDestination
-from fi_core.errors import InvalidData, RunError
+from fi_core.errors import ExitCode, InvalidData, RunError
 from fi_core.files import ParquetDestination
 from fi_core.logs import failure, timed
-from fi_job_contract.exit_codes import EXIT_ERROR
 
 from job_framework import ledger
 from job_framework.changes import Writes, date_bounds
@@ -107,9 +106,9 @@ def _guarded(publication: Publication, key: str, attempt: Callable[[], PublishRe
         return attempt()
     except Exception as error:  # noqa: BLE001 -- failure() logs it, with its traceback where it is a bug
         failure(log, f"could not publish {key}", error)
-        code = error.exit_code if isinstance(error, RunError) else EXIT_ERROR
-        kind = {3: "not_ready", 4: "unavailable", 5: "invalid_data"}.get(code, "error")
-        return PublishRecord(status="failed" if isinstance(error, PublishRefusedError) else raised, at=publication.clock(), error=f"{type(error).__name__}: {error}", exit_code=code, failure_kind=kind)
+        code = ExitCode.of(error)
+        status = "failed" if isinstance(error, PublishRefusedError) else raised
+        return PublishRecord(status=status, at=publication.clock(), error=f"{type(error).__name__}: {error}", exit_code=code, failure_kind=code.outcome)
 
 
 def _publish_tables(publication: Publication, destination: str, outputs: Mapping[str, TableOutput], writes: Mapping[str, Writes], open_destination: Opener) -> PublishRecord:

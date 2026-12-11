@@ -57,6 +57,6 @@ defaulted, since a wrong guess there is visible and cheap.
 ## Where the pieces come from
 
 job-framework is thin. `fi_core` owns rows and conformance, datasets and the loader, the drivers, files, HTTP,
-storage, logs, the environments file and diffs; `fi_job_contract` owns exit codes, termination status, the manifest
-and alert formatting. job-framework adds the batch shape: the interval and its day, write modes and the change plan,
+storage, logs, the environments file and diffs, and the contract a scheduler reads: exit codes, termination status
+and the manifest. job-framework adds the batch shape: the interval and its day, write modes and the change plan,
 the ledger, sinks, snapshots, and the `job` command.
